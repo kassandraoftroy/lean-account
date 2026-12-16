@@ -21,7 +21,7 @@ contract VerifiersTest is Setup {
 
     function test_signerValidation_checksProofButRejectsEmptyKeyEvenOnMagic() public {
         bytes32 hash = keccak256("estimate");
-        bytes memory signature = new bytes(65);
+        bytes memory signature = DUMMY_ECDSA_SIG;
         bytes memory data = abi.encodeCall(IERC7913SignatureVerifier.verify, ("", hash, signature));
         vm.expectCall(address(ecdsaVerifier), data, 1);
         vm.mockCall(address(ecdsaVerifier), data, abi.encode(VALID));
@@ -152,7 +152,7 @@ contract VerifiersTest is Setup {
 
     function test_leanSphincs_invalidKeysStillRunVerification() public {
         bytes32 hash = keccak256("estimate");
-        bytes memory signature = new bytes(LEAN_SPHINCS_SIGNATURE);
+        bytes memory signature = _dummyLeanSphincsSignature();
         bytes memory data = abi.encodeCall(ILeanSphincs.verify, (0, 0, hash, 0, signature));
         vm.expectCall(address(leanSphincs), data, 3);
         // Even a successful backend result cannot authorize an invalid key.

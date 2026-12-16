@@ -37,6 +37,11 @@ abstract contract Setup is Test {
     uint256 constant ECDSA_SIGNATURE = 65;
     string constant KAT = "test/fixtures/kat.json";
 
+    /// ZeroDev's ECDSA stub, also used by Pimlico's SimpleAccount.
+    /// https://github.com/zerodevapp/sdk/blob/d4c0c1a674c86ead7b8f2ed2ac9ead193dd5902d/packages/core/constants.ts#L14-L15
+    bytes constant DUMMY_ECDSA_SIG = hex"fffffffffffffffffffffffffffffff000000000000000000000000000000000"
+        hex"7aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1c";
+
     /// `SECP256K1_VERIFIER` of EIP-8141 (a provisional assignment there).
     address constant SECP256K1_VERIFIER = address(0x81a1);
 
@@ -100,6 +105,13 @@ abstract contract Setup is Test {
     function _ecdsa(uint256 privateKey, bytes32 hash) internal pure returns (bytes memory) {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(privateKey, hash);
         return abi.encodePacked(r, s, v);
+    }
+
+    /// For the first reference key and digest, changing the final path byte preserves all work up to
+    /// the root comparison. A different key or digest can cause an earlier rejection.
+    function _dummyLeanSphincsSignature() internal view returns (bytes memory signature) {
+        signature = vm.parseJsonBytes(vm.readFile(KAT), ".vectors[0].signature");
+        signature[signature.length - 1] ^= 0x01;
     }
 
     /// The `signature` of a user operation: each signature after its length on 2 bytes.

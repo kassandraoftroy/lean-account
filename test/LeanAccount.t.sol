@@ -204,6 +204,22 @@ contract LeanAccountTest is Setup {
         assertEq(recipient.balance, 1 ether);
     }
 
+    function test_validateUserOp_dummySignaturesRunBothVerifiers() public {
+        LeanSphincsSigner.Key memory key = _key("alice");
+        LeanAccountWith4337 account = _aliceAccount(key);
+        PackedUserOperation memory op = _pay(account, 1 ether);
+        bytes memory pq = _dummyLeanSphincsSignature();
+        op.signature = _pack(DUMMY_ECDSA_SIG, pq);
+        bytes32 hash = entryPoint.getUserOpHash(op);
+
+        vm.expectCall(address(1), abi.encode(hash), 1);
+        vm.expectCall(
+            address(leanSphincs), abi.encodeCall(leanSphincs.verify, (key.pkSeed, key.pkRoot, hash, 0, pq)), 1
+        );
+        vm.prank(address(entryPoint));
+        assertEq(account.validateUserOp(op, hash, 0), SIG_VALIDATION_FAILED);
+    }
+
     function test_validateUserOp_checksLaterProofsAfterAMismatchAndARevert() public {
         IPortableAccountCore.Signer[] memory list = new IPortableAccountCore.Signer[](3);
         list[0] = _signer(ecdsaVerifier, abi.encodePacked(alice));
@@ -212,14 +228,14 @@ contract LeanAccountTest is Setup {
         LeanAccountWith4337 account = _create(list);
 
         bytes32 hash = keccak256("estimate");
-        bytes memory pq = new bytes(LEAN_SPHINCS_SIGNATURE);
+        bytes memory pq = _dummyLeanSphincsSignature();
         vm.expectCall(
-            address(list[1].verifier), abi.encodeCall(IERC7913SignatureVerifier.verify, (hex"01", hash, hex"00")), 1
+            address(list[1].verifier), abi.encodeCall(IERC7913SignatureVerifier.verify, (hex"01", hash, hex"01")), 1
         );
         vm.expectCall(
             address(leanSphincsVerifier), abi.encodeCall(IERC7913SignatureVerifier.verify, (list[2].key, hash, pq)), 1
         );
-        assertEq(_validate(account, hash, _pack(new bytes(65), hex"00", pq)), SIG_VALIDATION_FAILED);
+        assertEq(_validate(account, hash, _pack(DUMMY_ECDSA_SIG, hex"01", pq)), SIG_VALIDATION_FAILED);
     }
 
     function test_validateUserOp_requiresExactERC7913MagicAndRejectsLegacyBool() public {
@@ -678,7 +694,7 @@ contract LeanAccountTest is Setup {
         assertEq(_validate(account, userOpHash, junk), SIG_VALIDATION_FAILED);
     }
 
-    /// Bytes of the shape of the two signatures: both verifiers run to their end, and the account refuses.
+    /// The account passes correctly framed random bytes to both verifiers and refuses the operation.
     function testFuzz_validateUserOp_failsOnAnyBytesOfTheRightShape(
         address owner,
         bytes18 pkSeed,
@@ -790,6 +806,40 @@ contract LeanAccountTest is Setup {
 
     // ------------------------------------------------------------------ the reference signer
 
+    function _referenceVector(string memory json, uint256 index)
+        private
+        pure
+        returns (bytes18 pkSeed, bytes18 pkRoot, bytes32 hash, bytes memory signature)
+    {
+        string memory at = string.concat(".vectors[", vm.toString(index), "].");
+        pkSeed = bytes18(vm.parseJsonBytes(json, string.concat(at, "pkSeed")));
+        pkRoot = bytes18(vm.parseJsonBytes(json, string.concat(at, "pkRoot")));
+        hash = vm.parseJsonBytes32(json, string.concat(at, "userOpHash"));
+        signature = vm.parseJsonBytes(json, string.concat(at, "signature"));
+    }
+
+    function test_validateUserOp_dummySignaturesTrackValidGasForReferenceVector() public {
+        (bytes18 pkSeed, bytes18 pkRoot, bytes32 hash, bytes memory pq) = _referenceVector(vm.readFile(KAT), 0);
+        LeanAccountWith4337 account = _create(DefaultVerifiers.hybridSigners(alice, pkSeed, pkRoot));
+        bytes memory ecdsa = _ecdsa(aliceKey, hash);
+        bytes memory dummyPq = _dummyLeanSphincsSignature();
+
+        // Check each dummy on its own. The first call also warms both verifiers outside --isolate.
+        assertEq(_validate(account, hash, _pack(ecdsa, dummyPq)), SIG_VALIDATION_FAILED);
+        assertEq(_validate(account, hash, _pack(DUMMY_ECDSA_SIG, pq)), SIG_VALIDATION_FAILED);
+        uint256 dummyEcdsaGas = vm.lastCallGas().gasTotalUsed;
+        assertEq(_validate(account, hash, _pack(DUMMY_ECDSA_SIG, dummyPq)), SIG_VALIDATION_FAILED);
+        uint256 dummyGas = vm.lastCallGas().gasTotalUsed;
+        assertEq(_validate(account, hash, _pack(ecdsa, pq)), SIG_VALIDATION_SUCCESS);
+        uint256 validGas = vm.lastCallGas().gasTotalUsed;
+
+        emit log_named_uint("validateUserOp, dummy ECDSA", dummyEcdsaGas);
+        emit log_named_uint("validateUserOp, two dummy signatures", dummyGas);
+        emit log_named_uint("validateUserOp, two valid signatures", validGas);
+        assertApproxEqRel(dummyEcdsaGas, validGas, 0.01e18);
+        assertApproxEqRel(dummyGas, validGas, 0.01e18);
+    }
+
     /// The signatures of leanSphincs's reference signer (script/kat.py), each of the message
     /// userOpHash || 0x00000000 under a key of the standard profile: an account of that key alone accepts them,
     /// and a default account accepts them with Alice's ECDSA signature.
@@ -798,11 +848,7 @@ contract LeanAccountTest is Setup {
         assertEq(vm.parseJsonBytes(json, ".messageSuffix"), hex"00000000");
         uint256 count;
         for (; vm.keyExistsJson(json, string.concat(".vectors[", vm.toString(count), "]")); count++) {
-            string memory at = string.concat(".vectors[", vm.toString(count), "].");
-            bytes18 pkSeed = bytes18(vm.parseJsonBytes(json, string.concat(at, "pkSeed")));
-            bytes18 pkRoot = bytes18(vm.parseJsonBytes(json, string.concat(at, "pkRoot")));
-            bytes32 userOpHash = vm.parseJsonBytes32(json, string.concat(at, "userOpHash"));
-            bytes memory signature = vm.parseJsonBytes(json, string.concat(at, "signature"));
+            (bytes18 pkSeed, bytes18 pkRoot, bytes32 userOpHash, bytes memory signature) = _referenceVector(json, count);
             assertEq(signature.length, LEAN_SPHINCS_SIGNATURE);
 
             LeanAccountWith4337 account = _create(_leanSphincsSigners(pkSeed, pkRoot));
