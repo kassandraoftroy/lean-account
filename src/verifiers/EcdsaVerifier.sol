@@ -18,10 +18,10 @@ contract EcdsaVerifier is IVerifier, IFrameVerifier {
     }
 
     function verify(bytes calldata key, bytes32 hash, bytes calldata signature) external pure returns (bytes4) {
-        if (!isKey(key)) return 0xffffffff;
+        // Gas estimation with a placeholder key must still pay for recovery.
         (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecoverCalldata(hash, signature);
         // forge-lint: disable-next-line(unsafe-typecast): isKey checks that the key is 20 bytes
-        if (err != ECDSA.RecoverError.NoError || recovered != address(bytes20(key))) return 0xffffffff;
+        if (!isKey(key) || err != ECDSA.RecoverError.NoError || recovered != address(bytes20(key))) return 0xffffffff;
         return this.verify.selector;
     }
 

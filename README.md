@@ -165,8 +165,8 @@ leanSPHINCS EVM verifier. Clients constructing the list themselves should make t
 
 | Signer | EVM verifier address | Key bytes | Frames proof verifier |
 | --- | --- | --- | --- |
-| [`EcdsaVerifier`](src/verifiers/EcdsaVerifier.sol) | `0x23e5Ad19B7b2055D7e4c8E30cf84364C5cf1914E` | 20-byte nonzero address | `0x81a1` |
-| [`LeanSphincsVerifier`](src/verifiers/LeanSphincsVerifier.sol) | `0x14108D0C9aFbce4767a9d86702165e3f268Fe407` | `bytes18 pkSeed` followed by `bytes18 pkRoot`, with a nonzero root | `0x81a3` |
+| [`EcdsaVerifier`](src/verifiers/EcdsaVerifier.sol) | `0xA6b86020C152cD8a5AEB81c599b3d6993E1B2c11` | 20-byte nonzero address | `0x81a1` |
+| [`LeanSphincsVerifier`](src/verifiers/LeanSphincsVerifier.sol) | `0x67c3c9Cd3BcEBE23660B1cff2899E2b4557b6D87` | `bytes18 pkSeed` followed by `bytes18 pkRoot`, with a nonzero root | `0x81a3` |
 
 The [CREATE2](https://eips.ethereum.org/EIPS/eip-1014) address commits to the ordered list and index in
 the salt. The proxy constructor always receives the shared implementation and empty initialization data.
@@ -185,10 +185,10 @@ address account = Create2.computeAddress(salt, hash, address(factory));
 when the factory address and proxy init code (including the initial implementation address) match.
 Deploy the same verifiers, Frame helper and `UniversalAccountFactory` through the same
 deterministic deployer with the same salt. Pin the build, including compiler settings, metadata and dependencies.
-The address commits to the verifier addresses, key encodings and order. The factory deploys the initial
-implementation in its constructor. Adding `deploymentNonce` changed the bytecode of both contracts, so
-their deterministic addresses and the proxy init code hash change with this release. The verifier
-addresses above stay the same.
+The address commits to the verifier addresses, key encodings and order. Both default EVM adapters have
+new addresses after the gas estimation fix. Substituting them changes the salt even for the same key bytes
+and deployment index. The shared validation code also changes the deterministic factory and implementation
+addresses and the proxy init code hash. Keep the original factory and verifier addresses for existing predictions.
 Wallets using boolean verifiers must transition to ERC-7913 records before relying on this release's signature validation.
 The chain ID, wallet choice, setup data, payer and transport are absent from the creation inputs.
 
@@ -342,6 +342,15 @@ Each signer signs the EntryPoint's `userOpHash` for ordinary operations or the
 account and EntryPoint. Encode a two-byte big-endian length and signature per signer in `signers()` order.
 ECDSA uses `r || s || v` over the digest. leanSPHINCS signs `digest || 0x00000000`. Before any update
 prefix, hybrid signatures occupy 5,715 bytes and PQ-only signatures occupy 5,648 bytes.
+
+**Gas estimation.** Following [ERC-4337](https://eips.ethereum.org/EIPS/eip-4337#smart-contract-account-interface),
+validation checks each complete length-prefixed proof even if an earlier signer fails. The default adapters
+also attempt signature verification for invalid keys. A failed check still invalidates the entire signature.
+Missing lengths and truncated proofs stop parsing.
+
+Use the actual keys and representative proof data for each signer. An all-zero placeholder can still
+underestimate gas. The underlying leanSPHINCS verifier can reject a malformed proof before completing
+all layers, and zero calldata bytes cost less than nonzero bytes.
 
 `setSigners4337(next, proofs)` replaces the whole list in a self-call authorized by the current signers. Every
 proposed signer supplies a proof of possession over `setSignersHash(next)`, an EIP-712 digest that binds the

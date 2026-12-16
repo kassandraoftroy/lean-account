@@ -4,6 +4,7 @@ pragma solidity ^0.8.28;
 import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
 import {IERC7913SignatureVerifier} from "@openzeppelin/contracts/interfaces/IERC7913.sol";
 import {ILeanSphincs} from "../src/interfaces/ILeanSphincs.sol";
+import {SignerValidation} from "../src/libraries/SignerValidation.sol";
 import {LeanSphincsVerifier} from "../src/verifiers/LeanSphincsVerifier.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
@@ -17,6 +18,15 @@ contract VerifiersTest is Setup {
 
     /// The order of secp256k1.
     uint256 constant N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
+
+    function test_signerValidation_checksProofButRejectsEmptyKeyEvenOnMagic() public {
+        bytes32 hash = keccak256("estimate");
+        bytes memory signature = new bytes(65);
+        bytes memory data = abi.encodeCall(IERC7913SignatureVerifier.verify, ("", hash, signature));
+        vm.expectCall(address(ecdsaVerifier), data, 1);
+        vm.mockCall(address(ecdsaVerifier), data, abi.encode(VALID));
+        assertFalse(SignerValidation.verify(_signer(ecdsaVerifier, ""), hash, signature));
+    }
 
     // ------------------------------------------------------------------ ECDSA
 
@@ -58,6 +68,16 @@ contract VerifiersTest is Setup {
         assertEq(
             ecdsaVerifier.verify(abi.encodePacked(address(0)), hash, new bytes(65)), INVALID, "zeros, the zero address"
         );
+    }
+
+    function test_ecdsa_invalidKeysStillRunRecovery() public {
+        bytes32 hash = keccak256("estimate");
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, hash);
+        bytes memory signature = abi.encodePacked(r, s, v);
+        vm.expectCall(address(1), abi.encode(hash, v, r, s), 3);
+        assertEq(ecdsaVerifier.verify(new bytes(20), hash, signature), INVALID);
+        assertEq(ecdsaVerifier.verify("", hash, signature), INVALID);
+        assertEq(ecdsaVerifier.verify(abi.encodePacked(alice, hex"00"), hash, signature), INVALID);
     }
 
     function testFuzz_ecdsa_verify(uint256 privateKey, bytes32 hash, bytes32 otherHash) public view {
@@ -128,6 +148,18 @@ contract VerifiersTest is Setup {
         assertEq(leanSphincsVerifier.verify(publicKey, hash, bytes.concat(signature, hex"00")), INVALID, "a byte more");
         assertEq(leanSphincsVerifier.verify(publicKey, hash, ""), INVALID, "nothing");
         assertEq(leanSphincsVerifier.verify(publicKey, hash, new bytes(LEAN_SPHINCS_SIGNATURE)), INVALID, "zeros");
+    }
+
+    function test_leanSphincs_invalidKeysStillRunVerification() public {
+        bytes32 hash = keccak256("estimate");
+        bytes memory signature = new bytes(LEAN_SPHINCS_SIGNATURE);
+        bytes memory data = abi.encodeCall(ILeanSphincs.verify, (0, 0, hash, 0, signature));
+        vm.expectCall(address(leanSphincs), data, 3);
+        // Even a successful backend result cannot authorize an invalid key.
+        vm.mockCall(address(leanSphincs), data, abi.encode(true));
+        assertEq(leanSphincsVerifier.verify(new bytes(36), hash, signature), INVALID);
+        assertEq(leanSphincsVerifier.verify("", hash, signature), INVALID);
+        assertEq(leanSphincsVerifier.verify(new bytes(37), hash, signature), INVALID);
     }
 
     /// The signatures of leanSphincs's reference signer (script/kat.py), each of hash || 0x00000000.

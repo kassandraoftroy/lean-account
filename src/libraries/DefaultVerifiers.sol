@@ -7,8 +7,8 @@ import {IPortableAccountCore as Core} from "../interfaces/IPortableAccountCore.s
 /// @dev Zero-salt CREATE2 deployments from script/Deploy.s.sol. These are EVM contracts.
 ///      The leanSPHINCS adapter's runtime also commits to its EVM and native verifier addresses.
 library DefaultVerifiers {
-    IVerifier internal constant ECDSA = IVerifier(0x23e5Ad19B7b2055D7e4c8E30cf84364C5cf1914E);
-    IVerifier internal constant LEAN_SPHINCS = IVerifier(0x14108D0C9aFbce4767a9d86702165e3f268Fe407);
+    IVerifier internal constant ECDSA = IVerifier(0xA6b86020C152cD8a5AEB81c599b3d6993E1B2c11);
+    IVerifier internal constant LEAN_SPHINCS = IVerifier(0x67c3c9Cd3BcEBE23660B1cff2899E2b4557b6D87);
     address internal constant LEAN_SPHINCS_EVM = 0x7d958f195d9198f6C7baEd30e4b440Afa33aC80e;
 
     error UnexpectedVerifierCode(address verifier);
@@ -46,11 +46,11 @@ library DefaultVerifiers {
     }
 
     function checkEcdsa() internal view {
-        _check(address(ECDSA), 0xcb2bec837b5ac7f7d914a1fb008eeb01db811d32db0f78a57c90f07b5794f66b);
+        _check(address(ECDSA), 0xe8658c3765ba630028ac4aa8bb72c29030aecc4a9c458f0e004cd431ecfb2ad2);
     }
 
     function checkLeanSphincs() internal view {
-        _check(address(LEAN_SPHINCS), 0x7e3e2e2617c923b06be5b47c2484165eb5804ea193f56d08447de094f8e83bc4);
+        _check(address(LEAN_SPHINCS), 0xc6330aa6baa01c9dce9da8407361f0bcb03b42f82985e541a32087e7c48a5075);
         _check(LEAN_SPHINCS_EVM, 0x061b0b4ddc34ba1a629a8afbffa16f20217cd825bc654a5a2b5db5699b7b4a4a);
     }
 

@@ -204,17 +204,22 @@ contract LeanAccountTest is Setup {
         assertEq(recipient.balance, 1 ether);
     }
 
-    function test_validateUserOp_stopsAfterBadFirstSignature() public {
-        IPortableAccountCore.Signer[] memory list = new IPortableAccountCore.Signer[](2);
+    function test_validateUserOp_checksLaterProofsAfterAMismatchAndARevert() public {
+        IPortableAccountCore.Signer[] memory list = new IPortableAccountCore.Signer[](3);
         list[0] = _signer(ecdsaVerifier, abi.encodePacked(alice));
         list[1] = _signer(new RevertingVerifier(), hex"01");
+        list[2] = _signer(leanSphincsVerifier, _publicKey(_key("last signer")));
         LeanAccountWith4337 account = _create(list);
 
-        PackedUserOperation memory op = _op(address(account), "", "");
-        op.signature = _pack(new bytes(65), hex"00");
-        vm.expectCall(address(list[1].verifier), abi.encodePacked(IERC7913SignatureVerifier.verify.selector), 0);
-        vm.prank(address(entryPoint));
-        assertEq(account.validateUserOp(op, bytes32(0), 0), SIG_VALIDATION_FAILED);
+        bytes32 hash = keccak256("estimate");
+        bytes memory pq = new bytes(LEAN_SPHINCS_SIGNATURE);
+        vm.expectCall(
+            address(list[1].verifier), abi.encodeCall(IERC7913SignatureVerifier.verify, (hex"01", hash, hex"00")), 1
+        );
+        vm.expectCall(
+            address(leanSphincsVerifier), abi.encodeCall(IERC7913SignatureVerifier.verify, (list[2].key, hash, pq)), 1
+        );
+        assertEq(_validate(account, hash, _pack(new bytes(65), hex"00", pq)), SIG_VALIDATION_FAILED);
     }
 
     function test_validateUserOp_requiresExactERC7913MagicAndRejectsLegacyBool() public {
