@@ -29,7 +29,9 @@ contract UpdatesTest is Setup {
         address proxy = factory.getAddress(initial, 0);
         uint256 deadline = block.timestamp + 1 days;
         bytes32 digest = initialImplementation.migrationHash(proxy, address(implementation), "", deadline);
-        factory.createAndMigrate(initial, 0, address(implementation), "", deadline, _hybrid(aliceKey, key, digest));
+        factory.createAndMigrateWithSig(
+            initial, 0, address(implementation), "", deadline, _hybrid(aliceKey, key, digest)
+        );
         LeanAccountWith4337 account = LeanAccountWith4337(payable(proxy));
         vm.deal(proxy, 1 ether);
         assertEq(account.updateNonce(), 1);

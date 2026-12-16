@@ -62,10 +62,11 @@ Neither the factory nor the account stores the index. Each account starts with `
 regardless of its index. Rotation and migration advance that local nonce and leave the address unchanged.
 The EntryPoint's ERC-4337 nonce and the native Frames transaction nonce order transactions independently.
 
-**Breaking change.** Even index zero uses the new salt and gives a different address from the previous
-signer-only derivation. Pass the index directly after `initial` in `getAddress`, `create`, `createAndMigrate`,
-`verifyInitialFrame` and `initializeProxy`. These calls have new ABI selectors. Keep the old factory,
-ABI and derivation for addresses predicted with the previous version, including prefunded addresses.
+**Breaking changes.** Even index zero uses the indexed salt and gives a different address from the previous
+signer-only derivation. Pass the index directly after `initial` in `getAddress`, `create`, both installation
+methods, `verifyInitialFrame` and `initializeProxy`. Replace calls to the former `createAndMigrate` with
+`createAndMigrateWithSig`, or use `createAndMigrateWithClaim` for native claims. Keep the old factory,
+ABI and derivation for addresses predicted with a previous version, including prefunded addresses.
 
 Build `initial` from unique `(verifier, key)` pairs.
 [`factory.getAddress(initial, deploymentNonce)`](src/interfaces/IUniversalAccountFactory.sol) checks for deployed
@@ -94,8 +95,8 @@ Use `verifyFrame()` on subsequent transactions once the list is stored.
 Anyone can record the committed list with the correct index. Repeating that step is harmless.
 If the storage step failed, check `signers()` and retry `initializeProxy(initial, deploymentNonce)`. Until then,
 `verifyInitialFrame(initial, deploymentNonce)` still works. If deployment already happened, omit `DEFAULT` and sign the
-updated transaction. The first successful rotation or migration closes all three activation paths
-(`initializeProxy`, `verifyInitialFrame` and `migrateSigned`) on that chain. Restoring the original keys
+updated transaction. The first successful rotation or migration closes `initializeProxy`,
+`verifyInitialFrame`, `migrateSigned` and `migrateWithClaim` on that chain. Restoring the original keys
 or returning to `LeanAccount` does not reopen them.
 
 The [deployment test](test/GenericBootloader.t.sol) measures one nonzero slot and 141 runtime bytes.
@@ -105,38 +106,58 @@ The [draft validation limits](https://eips.ethereum.org/EIPS/eip-8141#mempool) a
 100,000 execution gas including proofs. The [Frames tests](test/frame/Bootloader.t.sol) model approval
 and storage behavior. Execution gas, fee settlement and public mempool acceptance need client testing.
 
-### Install a wallet by signed relay
+### Install a wallet by relay
 
-Without Frames, the initial signers can still authorize a migration with one signature each. This also
-works for [ERC-7913](https://eips.ethereum.org/EIPS/eip-7913) verifiers without native claims, provided the
-destination accepts them. Use empty `initData` for the supplied wallets. A third-party wallet can define
-its own setup call. Deployment, key storage and installation succeed or revert together for a fresh address.
+Every initial signer authorizes the same installation digest. A relay can deliver the authorization
+as packed signatures or native Frames claims. Both factory calls require a fresh address. Deployment,
+key storage and migration succeed or revert together. Use empty `initData` for the supplied wallets.
+A third-party wallet can define its own setup call.
 
 ```solidity
 address account = factory.getAddress(initial, deploymentNonce);
 LeanAccount initialImplementation = factory.initialImplementation();
 bytes32 digest = initialImplementation.migrationHash(account, implementation, initData, deadline);
-// Each signer signs digest. Concatenate uint16 big-endian length and proof for each, in order.
-factory.createAndMigrate(initial, deploymentNonce, implementation, initData, deadline, signatures);
 ```
 
 The EIP-712 domain uses name `Bootloader`, version `1`, the chain ID and the predicted account as
 `verifyingContract`. This binds the signature to the selected index through the account address.
 The type remains `Migrate(address bootloader,address implementation,bytes initData,uint256 deadline)`.
 The `bootloader` field is `address(factory.initialImplementation())`. The deadline is a Unix timestamp in seconds.
+Anyone can submit **that exact installation** until expiry or the first rotation or migration.
+Setup sees the account itself as `msg.sender`. Avoid competing authorizations.
+
+**Packed signatures.** Each signer signs `digest`. Concatenate the big-endian `uint16` length and proof
+for each signer in order. This route works without Frames, including for plain ERC-7913 verifiers
+accepted by the destination.
+
+```solidity
+factory.createAndMigrateWithSig(initial, deploymentNonce, implementation, initData, deadline, signatures);
+```
+
 [`SignerValidation`](src/libraries/SignerValidation.sol) requires the ABI-encoded [ERC-7913](https://eips.ethereum.org/EIPS/eip-7913)
 `verify` magic value `0x024ad318` from every verifier. A legacy boolean response fails.
 
-The signature binds the wallet, setup and expiry. Anyone who sees it can submit **that exact installation**
-before expiry. Setup sees the account itself as `msg.sender`. Avoid competing authorizations. A signed
-installation remains usable until expiry or the first successful signer rotation or migration.
-Ordinary Frame transactions leave `updateNonce()` unchanged.
+**Native Frames claims.** Each initial signer supplies a [`PROOF` frame](https://eips.ethereum.org/EIPS/eip-8141#proof-frames)
+with `digest` as its explicit message. Use the verifier, key and proof encoding described under
+[Frames](#frames). A relay paying its own gas can use the following sequence.
+
+```text
+PROOF   One claim per initial signer with message = digest
+PROOF   Relay's own claims with message = 0
+VERIFY  Relay approves execution and payment
+SENDER  factory.createAndMigrateWithClaim(initial, deploymentNonce, implementation, initData, deadline)
+```
+
+`LeanAccount` checks `HASCLAIM` for every distinct signer claim over `digest`. A zero message selects
+the transaction signing hash and cannot authorize this installation. No packed signatures are passed
+to the factory. The [modeled relay tests](test/frame/Bootloader.t.sol) cover both delivery methods.
 
 **Already deployed?** `factory.create(initial, deploymentNonce)` records the keys only for a new proxy.
-If code exists, it simply returns the address. `createAndMigrate` requires a fresh deployment.
-Verify the expected proxy still uses the original `LeanAccount` and has update nonce zero. If its list is
-empty, call `initializeProxy(initial, deploymentNonce)` first. Then call
-`migrateSigned(implementation, initData, deadline, signatures)` directly on the proxy with the same proofs.
+If code exists, it simply returns the address. Verify the proxy still uses the original `LeanAccount`
+and has update nonce zero. If its list is empty, call `initializeProxy(initial, deploymentNonce)` first.
+Then call `migrateSigned(implementation, initData, deadline, signatures)` or
+`migrateWithClaim(implementation, initData, deadline)` directly on the proxy. The installation digest
+stays the same. Include the claims in the transaction that calls `migrateWithClaim`.
 
 ### Who submits and who pays?
 
@@ -186,9 +207,9 @@ when the factory address and proxy init code (including the initial implementati
 Deploy the same verifiers, Frame helper and `UniversalAccountFactory` through the same
 deterministic deployer with the same salt. Pin the build, including compiler settings, metadata and dependencies.
 The address commits to the verifier addresses, key encodings and order. The factory deploys the initial
-implementation in its constructor. Adding `deploymentNonce` changed the bytecode of both contracts, so
-their deterministic addresses and the proxy init code hash change with this release. The verifier
-addresses above stay the same.
+implementation in its constructor. The new installation methods change the bytecode of both contracts.
+With the supplied deployment scripts their deterministic addresses and the proxy init code hash change,
+even though the salt formula and verifier addresses stay the same.
 Wallets using boolean verifiers must transition to ERC-7913 records before relying on this release's signature validation.
 The chain ID, wallet choice, setup data, payer and transport are absent from the creation inputs.
 
@@ -221,7 +242,7 @@ There is no threshold recovery or ERC-1271 message validation.
 
 [`PortableAccountCore`](src/PortableAccountCore.sol) implements the common migration procedure.
 
-1. All current signers authorize a first signed installation, a
+1. All current signers authorize an installation by signature or claim, a
    [validation update](#validation-updates-on-erc-4337), an explicit execution-time `migrate` call,
    or a `SENDER` self-call for Frames.
 2. The destination implementation must accept the live list through
@@ -279,7 +300,7 @@ be used directly. There is no separate arbitrary installation path.
 
 | User | Starting point | Active wallet | Code changes |
 | --- | --- | --- | --- |
-| Alice | Fresh proxy | `LeanAccount` on Frames or a signed migration to `LeanAccountWith4337` | `migrate` through the active wallet |
+| Alice | Fresh proxy | `LeanAccount` on Frames or a relayed migration to `LeanAccountWith4337` | `migrate` through the active wallet |
 | Bob | Existing EOA via Frames default code | `LeanAccount` | `migrate` by Frames with EIP-7851 |
 | Carter | Existing EOA via Frames or sponsored EIP-7702 | `LeanAccountWith4337` | `migrate` by ERC-4337 or Frames with EIP-7851 |
 | Dan | Standalone deployment with constructor signers | `LeanAccount` | Fixed code, signer rotation by Frames |
@@ -291,7 +312,7 @@ the proxy and delegated EOA forms can change implementations.
 
 Bob can delegate directly to the same `LeanAccount` implementation used by the factory. The EOA keeps
 its address and initializes once by self-call with claims from every incoming signer. The proxy-only
-initialization and signed installation functions are unavailable to EOAs. Bob can rotate keys directly
+initialization and relayed installation functions are unavailable to EOAs. Bob can rotate keys directly
 with `setSigners(next)`. Carter can delegate directly to the dual account.
 
 Under the [Frames default-code migration proposal](https://eips.ethereum.org/EIPS/eip-8141#example-1c-moving-an-account-without-code-to-a-wallet),

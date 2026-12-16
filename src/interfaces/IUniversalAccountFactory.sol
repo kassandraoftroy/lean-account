@@ -20,13 +20,23 @@ interface IUniversalAccountFactory {
         external
         returns (address account);
 
-    /// @notice Deploy, initialize and install the signed destination. Requires a fresh address.
-    function createAndMigrate(
+    /// @notice Deploy a fresh account and install the destination using packed ERC-7913 signatures.
+    function createAndMigrateWithSig(
         IPortableAccountCore.Signer[] calldata initial,
         uint256 deploymentNonce,
         address target,
         bytes calldata initData,
         uint256 deadline,
         bytes calldata signatures
+    ) external returns (address account);
+
+    /// @notice Deploy a fresh account and install the destination using native Frames claims.
+    /// @dev Each initial signer must prove the account's migrationHash as the explicit PROOF message.
+    function createAndMigrateWithClaim(
+        IPortableAccountCore.Signer[] calldata initial,
+        uint256 deploymentNonce,
+        address target,
+        bytes calldata initData,
+        uint256 deadline
     ) external returns (address account);
 }

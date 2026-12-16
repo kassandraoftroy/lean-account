@@ -63,18 +63,33 @@ contract LeanAccount is LeanAccountBase {
         return MessageHashUtils.toTypedDataHash(domain, message);
     }
 
-    /// @notice The same authorization works at creation or on a previously deployed bootloader proxy.
+    /// @notice Install a wallet using packed signatures at creation or on an initialized bootloader proxy.
     function migrateSigned(address target, bytes calldata initData, uint256 deadline, bytes calldata signatures)
         external
+    {
+        bytes32 hash = _initialMigrationHash(target, initData, deadline);
+        require(SignerValidation.validate(_signers(), signatures, hash) == 0, InvalidAuthorization());
+        // Setup sees the account itself as caller, regardless of who submitted the authorization.
+        this.migrate(target, initData);
+    }
+
+    /// @notice Install a wallet using one native Frames claim per initial signer over migrationHash.
+    /// @dev The relay's transaction approval alone cannot authorize an installation.
+    function migrateWithClaim(address target, bytes calldata initData, uint256 deadline) external {
+        bytes32 hash = _initialMigrationHash(target, initData, deadline);
+        _requireClaims(_signers(), hash);
+        this.migrate(target, initData);
+    }
+
+    function _initialMigrationHash(address target, bytes calldata initData, uint256 deadline)
+        private
+        view
+        returns (bytes32)
     {
         require(block.timestamp <= deadline, InvalidAuthorization());
         _requireActivationOpen();
         // At update nonce zero, initializeProxy already checked the stored list and index against this address.
-        Signer[] memory current = _signers();
-        require(current.length != 0, NoSigners());
-        bytes32 hash = migrationHash(address(this), target, initData, deadline);
-        require(SignerValidation.validate(current, signatures, hash) == 0, InvalidAuthorization());
-        // Setup sees the account itself as caller, regardless of who submitted the authorization.
-        this.migrate(target, initData);
+        require(_signers().length != 0, NoSigners());
+        return migrationHash(address(this), target, initData, deadline);
     }
 }

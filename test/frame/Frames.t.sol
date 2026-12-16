@@ -355,7 +355,7 @@ contract FramesTest is FrameSetup {
         address sender = factory.getAddress(initial, 0);
         uint256 deadline = block.timestamp + 1 hours;
         bytes32 hash = initialImplementation.migrationHash(sender, address(frameCode), "", deadline);
-        factory.createAndMigrate(initial, 0, address(frameCode), "", deadline, _hybrid(aliceKey, key, hash));
+        factory.createAndMigrateWithSig(initial, 0, address(frameCode), "", deadline, _hybrid(aliceKey, key, hash));
         LeanAccountWith4337 account = LeanAccountWith4337(payable(sender));
         assertEq(account.implementation(), address(frameCode));
         _assertSigners(account, initial);
@@ -531,6 +531,17 @@ contract FramesTest is FrameSetup {
 
         bytes32 userOpHash = keccak256("an operation");
         assertEq(_validate(account, userOpHash, _hybrid(aliceKey, key, userOpHash)), SIG_VALIDATION_SUCCESS);
+    }
+
+    function test_withoutFrameTransactions_claimInstallationRollsBack() public {
+        IPortableAccountCore.Signer[] memory initial = new IPortableAccountCore.Signer[](1);
+        initial[0] = _signer(ecdsaVerifier, aliceBytes);
+        address predicted = factory.getAddress(initial, 0);
+        vm.expectRevert(LeanAccountBase.FrameInstructionFailed.selector);
+        factory.createAndMigrateWithClaim{gas: 1_000_000}(
+            initial, 0, address(implementation), "", block.timestamp + 1 days
+        );
+        assertEq(predicted.code.length, 0);
     }
 
     /// The shared helper is the exact code compiled by script/yul.py.
