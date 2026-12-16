@@ -176,6 +176,9 @@ each chain before using the address. Deploying a new bootloader cannot recover a
 
 ## Wallets and portability
 
+Wallet authors can use the [portable account ERC working draft](docs/portable-account-erc.md)
+to implement signer checks and test migration into and out of a new wallet.
+
 | Implementation | Frames | ERC-4337 | Rotate keys | Migrate preserving keys |
 | --- | --- | --- | --- | --- |
 | [`LeanAccount`](src/LeanAccount.sol) | Yes | No | Yes | Yes |
