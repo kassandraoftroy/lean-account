@@ -65,7 +65,8 @@ contract AccountBootloaderTest is Setup {
         uint256 deadline = block.timestamp + 1 hours;
         bytes32 digest = initialImplementation.migrationHash(predicted, target, "", deadline);
         bytes memory install = abi.encodeCall(
-            factory.createAndMigrate, (initial, deploymentNonce, target, "", deadline, _hybrid(aliceKey, key, digest))
+            factory.createAndMigrateWithSig,
+            (initial, deploymentNonce, target, "", deadline, _hybrid(aliceKey, key, digest))
         );
 
         (address owner, uint256 ownerKey) = makeAddrAndKey("relayer");

@@ -112,7 +112,7 @@ class Account:
                       self.address, *setup)
         signatures = self.signatures(digest, both=True)
         if current is None:
-            args = (FACTORY, "createAndMigrate((address,bytes)[],uint256,address,bytes,uint256,bytes)",
+            args = (FACTORY, "createAndMigrateWithSig((address,bytes)[],uint256,address,bytes,uint256,bytes)",
                     self.initial, DEPLOYMENT_NONCE)
         else:
             # A proxy can be deployed from the signer commitment before the keys are published.

@@ -41,8 +41,8 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         if (account.code.length == 0) _create(initial, deploymentNonce, salt);
     }
 
-    /// @notice Deploy and install in one call. An existing account can receive the same proofs directly.
-    function createAndMigrate(
+    /// @inheritdoc IUniversalAccountFactory
+    function createAndMigrateWithSig(
         Core.Signer[] calldata initial,
         uint256 deploymentNonce,
         address target,
@@ -50,10 +50,26 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         uint256 deadline,
         bytes calldata signatures
     ) external returns (address account) {
+        account = _createFresh(initial, deploymentNonce);
+        LeanAccount(payable(account)).migrateSigned(target, initData, deadline, signatures);
+    }
+
+    /// @inheritdoc IUniversalAccountFactory
+    function createAndMigrateWithClaim(
+        Core.Signer[] calldata initial,
+        uint256 deploymentNonce,
+        address target,
+        bytes calldata initData,
+        uint256 deadline
+    ) external returns (address account) {
+        account = _createFresh(initial, deploymentNonce);
+        LeanAccount(payable(account)).migrateWithClaim(target, initData, deadline);
+    }
+
+    function _createFresh(Core.Signer[] calldata initial, uint256 deploymentNonce) private returns (address) {
         bytes32 salt = _salt(initial, deploymentNonce);
         require(Create2.computeAddress(salt, PROXY_HASH).code.length == 0, Core.AlreadyInitialized());
-        account = _create(initial, deploymentNonce, salt);
-        LeanAccount(payable(account)).migrateSigned(target, initData, deadline, signatures);
+        return _create(initial, deploymentNonce, salt);
     }
 
     function _create(Core.Signer[] calldata initial, uint256 deploymentNonce, bytes32 salt)
