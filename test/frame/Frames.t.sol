@@ -352,10 +352,10 @@ contract FramesTest is FrameSetup {
     function test_relayedInstallationWorksBeforeAndAfterFrames() public {
         LeanSphincsSigner.Key memory key = _key("before Frames");
         IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, key);
-        address sender = factory.getAddress(initial);
+        address sender = factory.getAddress(initial, 0);
         uint256 deadline = block.timestamp + 1 hours;
         bytes32 hash = initialImplementation.migrationHash(sender, address(frameCode), "", deadline);
-        factory.createAndMigrate(initial, address(frameCode), "", deadline, _hybrid(aliceKey, key, hash));
+        factory.createAndMigrate(initial, 0, address(frameCode), "", deadline, _hybrid(aliceKey, key, hash));
         LeanAccountWith4337 account = LeanAccountWith4337(payable(sender));
         assertEq(account.implementation(), address(frameCode));
         _assertSigners(account, initial);

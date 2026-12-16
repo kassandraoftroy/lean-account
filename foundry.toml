@@ -19,11 +19,14 @@ fs_permissions = [
     { access = "read", path = "./lib/lean-sphincs/evm" },  # the verifier's SHA-256, and the one upstream records
 ]
 
+# Nested test dependencies must not change the metadata used for the pinned CREATE2 addresses.
+auto_detect_remappings = false
 remappings = [
     "account-abstraction/=lib/account-abstraction/contracts/",
     "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
     "forge-std/=lib/forge-std/src/",
     "lean-sphincs/=lib/lean-sphincs/evm/src/",
+    "openzeppelin-contracts/=lib/openzeppelin-contracts/",
 ]
 
 [fmt]

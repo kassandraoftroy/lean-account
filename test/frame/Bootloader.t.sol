@@ -71,7 +71,8 @@ contract FrameBootloaderTest is FrameSetup {
     function test_prefundedAccountApprovesPaymentBeforeStoringItsSigners() public {
         LeanSphincsSigner.Key memory key = _key("self-funded");
         Core.Signer[] memory initial = _hybridSigners(alice, key);
-        address sender = factory.getAddress(initial);
+        uint256 deploymentNonce = 42;
+        address sender = factory.getAddress(initial, deploymentNonce);
         LeanAccount account = LeanAccount(payable(sender));
         vm.deal(sender, 1 ether);
         assertEq(sender.code.length, 0);
@@ -79,19 +80,19 @@ contract FrameBootloaderTest is FrameSetup {
         // PROOF, DEFAULT deployment and VERIFY precede the SENDER call that writes the list.
         _proveHybrid(sender, key);
         vm.prank(FRAME_ENTRY_POINT);
-        factory.deploy(keccak256(abi.encode(initial)));
+        assertEq(factory.deploy(keccak256(abi.encode(initial, deploymentNonce))), sender);
         assertEq(account.implementation(), address(initialImplementation));
         assertEq(account.signers().length, 0);
         model.verifyFrame(APPROVE_EXECUTION_AND_PAYMENT);
         vm.record();
         vm.prank(FRAME_ENTRY_POINT);
-        account.verifyInitialFrame(initial);
+        account.verifyInitialFrame(initial, deploymentNonce);
         (, bytes32[] memory writes) = vm.accesses(sender);
         assertEq(writes.length, 0);
         assertTrue(model.senderApproved());
         assertEq(model.payer(), sender);
         assertEq(account.signers().length, 0);
-        assertTrue(_senderFrame(sender, 0, abi.encodeCall(account.initializeProxy, (initial))));
+        assertTrue(_senderFrame(sender, 0, abi.encodeCall(account.initializeProxy, (initial, deploymentNonce))));
         _assertSigners(account, initial);
         assertEq(account.updateNonce(), 0);
 
@@ -105,27 +106,30 @@ contract FrameBootloaderTest is FrameSetup {
 
     function test_initialApprovalNeedsTheCommittedListAndEveryClaim() public {
         Core.Signer[] memory initial = _hybridSigners(alice, _key("required"));
-        address sender = factory.getAddress(initial);
+        address sender = factory.getAddress(initial, 0);
         LeanAccount account = LeanAccount(payable(sender));
         vm.prank(FRAME_ENTRY_POINT);
-        factory.deploy(keccak256(abi.encode(initial)));
+        factory.deploy(keccak256(abi.encode(initial, uint256(0))));
         _proveEcdsa(aliceKey, 0, _begin(sender));
         model.verifyFrame(APPROVE_EXECUTION_AND_PAYMENT);
         vm.expectRevert(LeanAccountBase.NotFrameEntryPoint.selector);
-        account.verifyInitialFrame(initial);
+        account.verifyInitialFrame(initial, 0);
+        vm.prank(FRAME_ENTRY_POINT);
+        vm.expectRevert(LeanAccount.WrongInitialSigners.selector);
+        account.verifyInitialFrame(initial, 1);
 
         // This smaller list has a valid proof but commits to a different address.
         Core.Signer[] memory partialList = new Core.Signer[](1);
         partialList[0] = initial[0];
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert(LeanAccount.WrongInitialSigners.selector);
-        account.verifyInitialFrame(partialList);
+        account.verifyInitialFrame(partialList, 0);
         vm.expectRevert(LeanAccount.WrongInitialSigners.selector);
-        account.initializeProxy(partialList);
+        account.initializeProxy(partialList, 0);
 
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert(_missing(1, leanSphincsProof, keccak256(initial[1].key)));
-        account.verifyInitialFrame(initial);
+        account.verifyInitialFrame(initial, 0);
         _verifyReverts(sender, APPROVE_EXECUTION_AND_PAYMENT, Core.NoSigners.selector);
         assertFalse(model.senderApproved());
         assertEq(model.payer(), address(0));
@@ -133,24 +137,38 @@ contract FrameBootloaderTest is FrameSetup {
     }
 
     function test_sponsoredInitialFrameAcceptsPreviouslyStoredKeys() public {
+        _sponsoredInitialFrame(0, true);
+    }
+
+    function test_sponsoredInitialFrameStoresKeysOnAPredeployedProxy() public {
+        _sponsoredInitialFrame(7, false);
+    }
+
+    function _sponsoredInitialFrame(uint256 deploymentNonce, bool initialized) private {
         Core.Signer[] memory initial = new Core.Signer[](1);
         initial[0] = _signer(ecdsaVerifier, aliceBytes);
-        address sender = factory.create(initial);
+        address sender = factory.getAddress(initial, deploymentNonce);
         LeanAccount account = LeanAccount(payable(sender));
-        _assertSigners(account, initial);
+        if (initialized) {
+            assertEq(factory.create(initial, deploymentNonce), sender);
+            _assertSigners(account, initial);
+        } else {
+            assertEq(factory.deploy(keccak256(abi.encode(initial, deploymentNonce))), sender);
+            assertEq(account.signers().length, 0);
+        }
 
         bytes32 digest = _begin(sender);
         _proveEcdsa(aliceKey, 0, digest);
         _proveEcdsa(relayKey, 0, digest);
         model.verifyFrame(APPROVE_EXECUTION);
         vm.prank(FRAME_ENTRY_POINT);
-        account.verifyInitialFrame(initial);
+        account.verifyInitialFrame(initial, deploymentNonce);
         assertTrue(model.senderApproved());
         assertEq(model.payer(), address(0));
         _verify(relay, APPROVE_PAYMENT);
         assertEq(model.payer(), relay);
-        // Delivery of the planned initialization call is idempotent.
-        assertTrue(_senderFrame(sender, 0, abi.encodeCall(account.initializeProxy, (initial))));
+        assertEq(account.signers().length, initialized ? 1 : 0);
+        assertTrue(_senderFrame(sender, 0, abi.encodeCall(account.initializeProxy, (initial, deploymentNonce))));
         _assertSigners(account, initial);
         assertEq(sender.balance, 0);
         assertEq(account.updateNonce(), 0);
@@ -175,11 +193,11 @@ contract FrameBootloaderTest is FrameSetup {
 
         // A delegated EOA never derives its authority from a CREATE2 address.
         vm.expectRevert(Core.NotPortableAccount.selector);
-        account.initializeProxy(initial);
+        account.initializeProxy(initial, 0);
         model.verifyFrame(APPROVE_EXECUTION_AND_PAYMENT);
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert(Core.NotPortableAccount.selector);
-        account.verifyInitialFrame(initial);
+        account.verifyInitialFrame(initial, 0);
         bytes32 digest = initialImplementation.migrationHash(alice, address(frames), "", deadline);
         bytes memory proofs = _hybrid(aliceKey, key, digest);
         vm.expectRevert(Core.NotPortableAccount.selector);
@@ -201,13 +219,13 @@ contract FrameBootloaderTest is FrameSetup {
     function test_existingFrameSenderInstallsTheSignedWalletForAnUnfundedAccount() public {
         LeanSphincsSigner.Key memory key = _key("fresh");
         Core.Signer[] memory initial = _hybridSigners(alice, key);
-        address sender = factory.getAddress(initial);
+        address sender = factory.getAddress(initial, 0);
         bytes32 digest = initialImplementation.migrationHash(sender, address(frames), "", deadline);
         bytes memory signatures = _hybrid(aliceKey, key, digest);
 
         _beginRelay();
         bytes memory install =
-            abi.encodeCall(factory.createAndMigrate, (initial, address(frames), "", deadline, signatures));
+            abi.encodeCall(factory.createAndMigrate, (initial, 0, address(frames), "", deadline, signatures));
         assertTrue(_senderFrame(address(factory), 0, install));
         LeanAccount account = LeanAccount(payable(sender));
         assertEq(account.implementation(), address(frames));
@@ -229,7 +247,7 @@ contract FrameBootloaderTest is FrameSetup {
     function test_relayCannotChooseTheWalletOfAPredeployedAccount() public {
         LeanSphincsSigner.Key memory key = _key("predeploy");
         Core.Signer[] memory initial = _hybridSigners(alice, key);
-        address sender = factory.create(initial);
+        address sender = factory.create(initial, 0);
         LeanAccount account = LeanAccount(payable(sender));
         bytes32 digest = initialImplementation.migrationHash(sender, address(frames), "", deadline);
         bytes memory signatures = _hybrid(aliceKey, key, digest);
@@ -252,7 +270,7 @@ contract FrameBootloaderTest is FrameSetup {
         Core.Signer[] memory initial = new Core.Signer[](2);
         initial[0] = _signer(ecdsaVerifier, aliceBytes);
         initial[1] = _signer(new EcdsaVerifier(), aliceBytes);
-        address sender = factory.create(initial);
+        address sender = factory.create(initial, 0);
         bytes32 digest = initialImplementation.migrationHash(sender, address(frames), "", deadline);
         bytes memory signature = _ecdsa(aliceKey, digest);
         bytes memory duplicate =
@@ -261,7 +279,7 @@ contract FrameBootloaderTest is FrameSetup {
         model.verifyFrame(APPROVE_EXECUTION_AND_PAYMENT);
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert(duplicate);
-        LeanAccount(payable(sender)).verifyInitialFrame(initial);
+        LeanAccount(payable(sender)).verifyInitialFrame(initial, 0);
         _verifyReverts(sender, APPROVE_EXECUTION_AND_PAYMENT, duplicate);
         assertFalse(model.senderApproved());
         vm.expectRevert(duplicate);
@@ -276,15 +294,16 @@ contract FrameBootloaderTest is FrameSetup {
     function _assertActivationClosed(
         LeanAccount account,
         Core.Signer[] memory initial,
+        uint256 deploymentNonce,
         bytes memory unusedAuthorization
     ) private {
         model.verifyFrame(APPROVE_EXECUTION_AND_PAYMENT);
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert(Core.AlreadyInitialized.selector);
-        account.verifyInitialFrame(initial);
+        account.verifyInitialFrame(initial, deploymentNonce);
         assertFalse(model.senderApproved());
         vm.expectRevert(Core.AlreadyInitialized.selector);
-        account.initializeProxy(initial);
+        account.initializeProxy(initial, deploymentNonce);
         vm.expectRevert(Core.AlreadyInitialized.selector);
         account.migrateSigned(address(frames), "", deadline, unusedAuthorization);
         assertEq(account.implementation(), address(initialImplementation));
@@ -295,7 +314,7 @@ contract FrameBootloaderTest is FrameSetup {
         Core.Signer[] memory initial = _hybridSigners(alice, key);
         (address bob, uint256 bobKey) = makeAddrAndKey("replacement ECDSA key");
         Core.Signer[] memory next = _hybridSigners(bob, key);
-        address sender = factory.create(initial);
+        address sender = factory.create(initial, 0);
         LeanAccount account = LeanAccount(payable(sender));
         vm.deal(sender, 1 ether);
         bytes32 digest = initialImplementation.migrationHash(sender, address(frames), "", deadline);
@@ -325,9 +344,9 @@ contract FrameBootloaderTest is FrameSetup {
         _assertSigners(account, next);
         assertEq(account.implementation(), address(initialImplementation));
         assertEq(account.updateNonce(), 1);
-        assertEq(factory.getAddress(initial), sender);
+        assertEq(factory.getAddress(initial, 0), sender);
         _proveHybrid(sender, key);
-        _assertActivationClosed(account, initial, unusedAuthorization);
+        _assertActivationClosed(account, initial, 0, unusedAuthorization);
         _verifyReverts(
             sender, APPROVE_EXECUTION_AND_PAYMENT, _missing(0, SECP256K1_VERIFIER, bytes32(uint256(uint160(bob))))
         );
@@ -338,7 +357,7 @@ contract FrameBootloaderTest is FrameSetup {
         _assertSigners(account, initial);
         assertEq(account.updateNonce(), 2);
         _proveHybrid(sender, key);
-        _assertActivationClosed(account, initial, unusedAuthorization);
+        _assertActivationClosed(account, initial, 0, unusedAuthorization);
         _verify(sender, APPROVE_EXECUTION_AND_PAYMENT);
     }
 
@@ -346,7 +365,7 @@ contract FrameBootloaderTest is FrameSetup {
         LeanSphincsSigner.Key memory key = _key("retain PQ");
         Core.Signer[] memory initial = _hybridSigners(alice, key);
         Core.Signer[] memory next = _leanSphincsSigners(key.pkSeed, key.pkRoot);
-        address sender = factory.create(initial);
+        address sender = factory.create(initial, 0);
         LeanAccount account = LeanAccount(payable(sender));
         vm.deal(sender, 1 ether);
 
@@ -362,7 +381,7 @@ contract FrameBootloaderTest is FrameSetup {
         _proveHybrid(sender, key);
         model.verifyFrame(APPROVE_EXECUTION_AND_PAYMENT);
         vm.prank(FRAME_ENTRY_POINT);
-        account.verifyInitialFrame(initial);
+        account.verifyInitialFrame(initial, 0);
         bytes memory retry = abi.encodeCall(account.setSignersAndMigrate, (next, address(frameCode), ""));
         assertTrue(_senderFrame(sender, 0, retry));
         assertEq(account.implementation(), address(frameCode));
@@ -373,8 +392,11 @@ contract FrameBootloaderTest is FrameSetup {
     function test_framesOnlyRotationThenMigrationTo4337AndBackKeepsTheLivePolicy() public {
         LeanSphincsSigner.Key memory key = _key("rotation");
         Core.Signer[] memory initial = _hybridSigners(alice, key);
-        address sender = factory.create(initial);
+        uint256 deploymentNonce = 42;
+        address sender = factory.create(initial, deploymentNonce);
+        LeanAccount primary = LeanAccount(payable(factory.create(initial, 0)));
         LeanAccountWith4337 account = LeanAccountWith4337(payable(sender));
+        assertEq(account.updateNonce(), 0);
         vm.deal(sender, 10 ether);
         bytes32 digest = initialImplementation.migrationHash(sender, address(frames), "", deadline);
         bytes memory unusedAuthorization = _hybrid(aliceKey, key, digest);
@@ -386,7 +408,7 @@ contract FrameBootloaderTest is FrameSetup {
         assertEq(account.implementation(), address(initialImplementation));
         assertEq(account.updateNonce(), 1);
         _assertSigners(account, current);
-        assertEq(factory.getAddress(initial), sender);
+        assertEq(factory.getAddress(initial, deploymentNonce), sender);
 
         // Only the current authority is needed to move again and submit an operation through the EntryPoint.
         _proveLeanSphincs(key, 0, _begin(sender));
@@ -395,6 +417,7 @@ contract FrameBootloaderTest is FrameSetup {
         assertEq(account.updateNonce(), 2);
         _assertSigners(account, current);
         PackedUserOperation memory op = _pay(account, 1 ether);
+        assertEq(op.nonce, 0);
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
         assertEq(recipient.balance, 1 ether);
@@ -406,8 +429,12 @@ contract FrameBootloaderTest is FrameSetup {
         assertEq(account.implementation(), address(initialImplementation));
         assertEq(account.updateNonce(), 3);
         _proveHybrid(sender, key);
-        _assertActivationClosed(LeanAccount(payable(sender)), initial, unusedAuthorization);
+        _assertActivationClosed(LeanAccount(payable(sender)), initial, deploymentNonce, unusedAuthorization);
+        assertEq(factory.create(initial, deploymentNonce), sender);
+        assertEq(account.updateNonce(), 3);
         _assertSigners(account, current);
+        _assertSigners(primary, initial);
+        assertEq(primary.updateNonce(), 0);
         _proveLeanSphincs(key, 0, _begin(sender));
         _verify(sender, APPROVE_EXECUTION_AND_PAYMENT);
     }

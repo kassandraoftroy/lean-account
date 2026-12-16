@@ -15,8 +15,9 @@ lib/lean-sphincs/evm/sphincs.py (about a minute for key generation and some seco
     PRIVATE_KEY                a test key that pays for setup and funds the account and fallback handleOps sender
     UNIVERSAL_ACCOUNT_FACTORY  the UniversalAccountFactory address from Deploy.s.sol
     IMPLEMENTATION             the LeanAccountWith4337 migration target
+    DEPLOYMENT_NONCE           optional uint256 account index for these keys (defaults to 0)
     BUNDLER_URL                optional ERC-4337 bundler for the installed wallet's EntryPoint
-    E2E_STATE                  optional file of the account's keys (another file is another account)
+    E2E_STATE                  optional file of keys, reusable across account indices
     RECIPIENT                  optional payment recipient (defaults to the address of PRIVATE_KEY)
 
 The keys of the account are made on the first run and kept in script/.e2e.json (not committed): throwaway keys of a
@@ -39,6 +40,7 @@ RPC = os.environ.get("RPC_URL") or sys.exit("RPC_URL is not set")
 FUNDER_KEY = os.environ.get("PRIVATE_KEY") or sys.exit("PRIVATE_KEY is not set")
 FACTORY = os.environ.get("UNIVERSAL_ACCOUNT_FACTORY") or sys.exit("UNIVERSAL_ACCOUNT_FACTORY is not set")
 IMPLEMENTATION = os.environ.get("IMPLEMENTATION") or sys.exit("IMPLEMENTATION is not set")
+DEPLOYMENT_NONCE = os.environ.get("DEPLOYMENT_NONCE", "0")
 BUNDLER = os.environ.get("BUNDLER_URL")
 # Deploy.s.sol checks these addresses and their code against DefaultVerifiers.sol.
 ECDSA = "0x23e5Ad19B7b2055D7e4c8E30cf84364C5cf1914E"
@@ -90,7 +92,7 @@ class Account:
         print("the leanSphincs key (standard profile): about a minute...", flush=True)
         self.pk, self.sk = sphincs.keygen(bytes.fromhex(state["seed"][2:]), sphincs.STANDARD)
         self.initial = "[(%s,%s),(%s,0x%s)]" % (ECDSA, self.owner, LEAN_SPHINCS, self.pk.hex())
-        self.address = call(FACTORY, "getAddress((address,bytes)[])(address)", self.initial)
+        self.address = call(FACTORY, "getAddress((address,bytes)[],uint256)(address)", self.initial, DEPLOYMENT_NONCE)
 
     def implementation(self):
         if cast("code", self.address, "--rpc-url", RPC) == "0x":
@@ -110,11 +112,12 @@ class Account:
                       self.address, *setup)
         signatures = self.signatures(digest, both=True)
         if current is None:
-            args = (FACTORY, "createAndMigrate((address,bytes)[],address,bytes,uint256,bytes)", self.initial)
+            args = (FACTORY, "createAndMigrate((address,bytes)[],uint256,address,bytes,uint256,bytes)",
+                    self.initial, DEPLOYMENT_NONCE)
         else:
             # A proxy can be deployed from the signer commitment before the keys are published.
             if self.signer_count() == 0:
-                cast("send", self.address, "initializeProxy((address,bytes)[])", self.initial,
+                cast("send", self.address, "initializeProxy((address,bytes)[],uint256)", self.initial, DEPLOYMENT_NONCE,
                      "--private-key", FUNDER_KEY, "--rpc-url", RPC)
             args = (self.address, "migrateSigned(address,bytes,uint256,bytes)")
         receipt = json.loads(cast("send", *args, *setup, signatures, "--private-key", FUNDER_KEY,
@@ -218,7 +221,8 @@ def send(account, what, call_data, verification_gas, call_gas, both, update=b"")
 def main():
     account = Account()
     funder = cast("wallet", "address", "--private-key", FUNDER_KEY)
-    print("account %s (ECDSA key %s, leanSphincs key 0x%s)" % (account.address, account.owner, account.pk.hex()))
+    print("account %s at index %s (ECDSA key %s, leanSphincs key 0x%s)" %
+          (account.address, DEPLOYMENT_NONCE, account.owner, account.pk.hex()))
     print("EntryPoint %s, bundler: %s" % (account.entry_point, "yes" if BUNDLER else "no"))
 
     current = account.implementation()

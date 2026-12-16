@@ -3,7 +3,30 @@ pragma solidity ^0.8.28;
 
 import {IPortableAccountCore} from "./IPortableAccountCore.sol";
 
-/// @notice Derives the factory proxy address committed to the ordered initial signers.
+/// @notice Each ordered initial signer list and wallet-selected index identifies one proxy.
+/// @dev The CREATE2 salt is keccak256(abi.encode(initial, deploymentNonce)), including at index zero.
 interface IUniversalAccountFactory {
-    function getAddress(IPortableAccountCore.Signer[] calldata initial) external view returns (address);
+    /// @notice Validate the initial list and predict the address without consuming the index.
+    function getAddress(IPortableAccountCore.Signer[] calldata initial, uint256 deploymentNonce)
+        external
+        view
+        returns (address);
+
+    /// @notice Deploy the proxy without storing signers in the DEFAULT frame.
+    function deploy(bytes32 salt) external returns (address account);
+
+    /// @notice Deploy and initialize a new proxy or return the existing address untouched.
+    function create(IPortableAccountCore.Signer[] calldata initial, uint256 deploymentNonce)
+        external
+        returns (address account);
+
+    /// @notice Deploy, initialize and install the signed destination. Requires a fresh address.
+    function createAndMigrate(
+        IPortableAccountCore.Signer[] calldata initial,
+        uint256 deploymentNonce,
+        address target,
+        bytes calldata initData,
+        uint256 deadline,
+        bytes calldata signatures
+    ) external returns (address account);
 }

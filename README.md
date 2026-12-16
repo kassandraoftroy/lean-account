@@ -12,7 +12,7 @@ Every initial signer is required. The default profile uses one ECDSA key and one
 Other ordered lists of verifier and key pairs are supported.
 
 ```text
-            Initial signers → UniversalAccountFactory
+    Initial signers + index → UniversalAccountFactory
                                 │
                                 ▼
                    1. LeanAccount at the proxy
@@ -43,12 +43,32 @@ across compatible EVM chains. **Every proxy starts on `LeanAccount`.** The facto
 implementation in its constructor. The signers can stay on it or choose any compatible wallet, including
 a third-party implementation, at creation or later.
 
-The ordered initial signer list determines the CREATE2 salt for an [ERC-1967 proxy](https://eips.ethereum.org/EIPS/eip-1967).
-With matching deployments across chains, the same list gives the same address even when users choose
-different wallets or transaction types on each chain.
+Wallets can use the same credentials for independent accounts, for example one for savings and one for
+payments. The wallet chooses a `uint256 deploymentNonce` for each account. Use **0** as the default index.
+The [ERC-1967 proxy](https://eips.ethereum.org/EIPS/eip-1967) uses the CREATE2 salt
+`keccak256(abi.encode(initial, deploymentNonce))`. The factory has no counter, so wallets can predict
+and prefund addresses before deployment and create them in any order on each chain.
+
+```solidity
+address primary = factory.getAddress(initial, 0);
+address secondary = factory.getAddress(initial, 1);
+
+factory.create(initial, 1);
+factory.create(initial, 0);
+```
+
+Keep the index with the original ordered signer list to recover the address and initialize the proxy.
+Neither the factory nor the account stores the index. Each account starts with `updateNonce() == 0`
+regardless of its index. Rotation and migration advance that local nonce and leave the address unchanged.
+The EntryPoint's ERC-4337 nonce and the native Frames transaction nonce order transactions independently.
+
+**Breaking change.** Even index zero uses the new salt and gives a different address from the previous
+signer-only derivation. Pass the index directly after `initial` in `getAddress`, `create`, `createAndMigrate`,
+`verifyInitialFrame` and `initializeProxy`. These calls have new ABI selectors. Keep the old factory,
+ABI and derivation for addresses predicted with the previous version, including prefunded addresses.
 
 Build `initial` from unique `(verifier, key)` pairs.
-[`factory.getAddress(initial)`](src/interfaces/IUniversalAccountFactory.sol) checks for deployed
+[`factory.getAddress(initial, deploymentNonce)`](src/interfaces/IUniversalAccountFactory.sol) checks for deployed
 verifier code, nonempty keys and a nonempty list. Before sending funds, check the actual verifier code,
 key encoding, and the intended wallet's `checkSigners(initial)`. The factory cannot check scheme-specific
 key validity. For native Frames use, each key must resolve to a distinct, supported proof claim.
@@ -56,14 +76,14 @@ key validity. For native Frames use, each key must resolve to a distinct, suppor
 ### Use the address directly with Frames
 
 In the [draft deployment sequence](https://eips.ethereum.org/EIPS/eip-8141#example-1b-simple-account-deployment),
-set `tx.sender` to `factory.getAddress(initial)` and prefund it for gas. Every signer proves the same
+set `tx.sender` to `factory.getAddress(initial, deploymentNonce)` and prefund it for gas. Every signer proves the same
 transaction signing hash, which covers these frames. No separate installation signature is needed.
 
 ```text
 PROOF    One native claim for each signer
-DEFAULT  factory.deploy(keccak256(abi.encode(initial)))  if no code yet
-VERIFY   account.verifyInitialFrame(initial)             execution + payment
-SENDER   account.initializeProxy(initial)                store the keys
+DEFAULT  factory.deploy(keccak256(abi.encode(initial, deploymentNonce)))  if no code yet
+VERIFY   account.verifyInitialFrame(initial, deploymentNonce)             execution + payment
+SENDER   account.initializeProxy(initial, deploymentNonce)                store the keys
 ```
 
 The deployment writes only the proxy's implementation slot. During `VERIFY`, `LeanAccount` recomputes
@@ -71,9 +91,9 @@ the address through its immutable factory, checks the claims and approves the re
 writing storage. For sponsorship, approve execution only and add the payer's `VERIFY` before `SENDER`.
 Use `verifyFrame()` on subsequent transactions once the list is stored.
 
-Anyone can record the exact committed list. Repeating that step with the same keys is harmless.
-If the storage step failed, check `signers()` and retry `initializeProxy(initial)`. Until then,
-`verifyInitialFrame(initial)` still works. If deployment already happened, omit `DEFAULT` and sign the
+Anyone can record the committed list with the correct index. Repeating that step is harmless.
+If the storage step failed, check `signers()` and retry `initializeProxy(initial, deploymentNonce)`. Until then,
+`verifyInitialFrame(initial, deploymentNonce)` still works. If deployment already happened, omit `DEFAULT` and sign the
 updated transaction. The first successful rotation or migration closes all three activation paths
 (`initializeProxy`, `verifyInitialFrame` and `migrateSigned`) on that chain. Restoring the original keys
 or returning to `LeanAccount` does not reopen them.
@@ -93,15 +113,16 @@ destination accepts them. Use empty `initData` for the supplied wallets. A third
 its own setup call. Deployment, key storage and installation succeed or revert together for a fresh address.
 
 ```solidity
-address account = factory.getAddress(initial);
+address account = factory.getAddress(initial, deploymentNonce);
 LeanAccount initialImplementation = factory.initialImplementation();
 bytes32 digest = initialImplementation.migrationHash(account, implementation, initData, deadline);
 // Each signer signs digest. Concatenate uint16 big-endian length and proof for each, in order.
-factory.createAndMigrate(initial, implementation, initData, deadline, signatures);
+factory.createAndMigrate(initial, deploymentNonce, implementation, initData, deadline, signatures);
 ```
 
 The EIP-712 domain uses name `Bootloader`, version `1`, the chain ID and the predicted account as
-`verifyingContract`. The type is `Migrate(address bootloader,address implementation,bytes initData,uint256 deadline)`.
+`verifyingContract`. This binds the signature to the selected index through the account address.
+The type remains `Migrate(address bootloader,address implementation,bytes initData,uint256 deadline)`.
 The `bootloader` field is `address(factory.initialImplementation())`. The deadline is a Unix timestamp in seconds.
 [`SignerValidation`](src/libraries/SignerValidation.sol) requires the ABI-encoded [ERC-7913](https://eips.ethereum.org/EIPS/eip-7913)
 `verify` magic value `0x024ad318` from every verifier. A legacy boolean response fails.
@@ -111,10 +132,10 @@ before expiry. Setup sees the account itself as `msg.sender`. Avoid competing au
 installation remains usable until expiry or the first successful signer rotation or migration.
 Ordinary Frame transactions leave `updateNonce()` unchanged.
 
-**Already deployed?** `factory.create(initial)` deploys and records the keys for a new proxy. If code exists
-it simply returns the address. `createAndMigrate` refuses to forward signatures into an existing wallet.
+**Already deployed?** `factory.create(initial, deploymentNonce)` records the keys only for a new proxy.
+If code exists, it simply returns the address. `createAndMigrate` requires a fresh deployment.
 Verify the expected proxy still uses the original `LeanAccount` and has update nonce zero. If its list is
-empty, call `initializeProxy(initial)` first. Then call
+empty, call `initializeProxy(initial, deploymentNonce)` first. Then call
 `migrateSigned(implementation, initData, deadline, signatures)` directly on the proxy with the same proofs.
 
 ### Who submits and who pays?
@@ -131,7 +152,7 @@ the relay's operation. Check the operation result and installed code even if the
 Alice's own first UserOperation can still use nonce zero.
 
 The [relay tests](test/AccountBootloader.t.sol) encode a hybrid installation inside an ECDSA-only sender's
-UserOperation in 7,072 bytes, or 7,136 with the test paymaster. A second leanSPHINCS proof for the outer
+UserOperation in 7,104 bytes, or 7,168 with the test paymaster. A second leanSPHINCS proof for the outer
 sender would exceed the [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562#limitations) 8,192-byte limit.
 These measurements do not establish public bundler acceptance.
 
@@ -147,25 +168,27 @@ leanSPHINCS EVM verifier. Clients constructing the list themselves should make t
 | [`EcdsaVerifier`](src/verifiers/EcdsaVerifier.sol) | `0x23e5Ad19B7b2055D7e4c8E30cf84364C5cf1914E` | 20-byte nonzero address | `0x81a1` |
 | [`LeanSphincsVerifier`](src/verifiers/LeanSphincsVerifier.sol) | `0x14108D0C9aFbce4767a9d86702165e3f268Fe407` | `bytes18 pkSeed` followed by `bytes18 pkRoot`, with a nonzero root | `0x81a3` |
 
-The [CREATE2](https://eips.ethereum.org/EIPS/eip-1014) address depends on the initial list and deployment recipe.
+The [CREATE2](https://eips.ethereum.org/EIPS/eip-1014) address commits to the ordered list and index in
+the salt. The proxy constructor always receives the shared implementation and empty initialization data.
 
 ```solidity
 LeanAccount initialImplementation = factory.initialImplementation();
 IPortableAccountCore.Signer[] memory initial = DefaultVerifiers.hybridSigners(owner, pkSeed, pkRoot);
-bytes32 salt = keccak256(abi.encode(initial));
+bytes32 salt = keccak256(abi.encode(initial, deploymentNonce));
 bytes32 hash = keccak256(abi.encodePacked(
     type(ERC1967Proxy).creationCode, abi.encode(address(initialImplementation), "")
 ));
 address account = Create2.computeAddress(salt, hash, address(factory));
 ```
 
-**What must match across chains?** Deploy the same verifiers, Frame helper and `UniversalAccountFactory` through the same
+**What must match across chains?** Reusing the same ordered signers and index gives the same address
+when the factory address and proxy init code (including the initial implementation address) match.
+Deploy the same verifiers, Frame helper and `UniversalAccountFactory` through the same
 deterministic deployer with the same salt. Pin the build, including compiler settings, metadata and dependencies.
 The address commits to the verifier addresses, key encodings and order. The factory deploys the initial
-implementation in its constructor, so changes to either contract's creation code change the deterministic
-factory address and the predicted account addresses. Keep the original deployment recipe for previously
-derived addresses, including undeployed ones. The move to [`src/interfaces/`](src/interfaces) changes
-Solidity metadata and both adapter addresses. The underlying leanSPHINCS EVM verifier is unchanged.
+implementation in its constructor. Adding `deploymentNonce` changed the bytecode of both contracts, so
+their deterministic addresses and the proxy init code hash change with this release. The verifier
+addresses above stay the same.
 Wallets using boolean verifiers must transition to ERC-7913 records before relying on this release's signature validation.
 The chain ID, wallet choice, setup data, payer and transport are absent from the creation inputs.
 
@@ -398,7 +421,8 @@ the earlier update intact. See [the modeled update sequences](test/frame/Updates
 ## Build and test
 
 Clone with `--recurse-submodules`, or run `git submodule update --init --recursive` in an existing checkout.
-The build uses Solidity 0.8.33, via IR, with a Cancun EVM target.
+The build uses Solidity 0.8.33, via IR, with a Cancun EVM target. [`foundry.toml`](foundry.toml) pins the
+import remappings because auto-detecting nested test dependencies can change metadata and CREATE2 addresses.
 
 ```sh
 forge test
@@ -417,8 +441,9 @@ size limit. [`test/AccountBootloader.t.sol`](test/AccountBootloader.t.sol) cover
 sponsorship and a separate first UserOperation. [Validation update tests](test/Validation4337.t.sol)
 cover stale authority, mixed bundles, rollback of invalid updates and continued control by the new keys
 after a failed application.
-[`test/GenericBootloader.t.sol`](test/GenericBootloader.t.sol) covers deterministic creation, PQ-only
-installation, an ERC-7913 P-256 verifier, typed relay signatures, destination checks and rollback.
+[`test/GenericBootloader.t.sol`](test/GenericBootloader.t.sol) checks CREATE2 predictions and deploys the same
+indices in opposite orders on two modeled chains. It also covers PQ-only installation, an ERC-7913 P-256
+verifier, typed relay signatures, destination checks and rollback.
 [ERC-4337](test/Updates.t.sol) and [Frames](test/frame/Updates.t.sol) update tests cover atomic rotation,
 nonce continuity and migration failure for proxies and delegated EOAs.
 
@@ -460,7 +485,8 @@ Check the deployer and EntryPoint code on each network. The script does not auth
 adapters separately when using this script.
 
 [`script/e2e.py`](script/e2e.py) uses throwaway account keys and a funded `PRIVATE_KEY`. Set `RPC_URL`,
-`UNIVERSAL_ACCOUNT_FACTORY` and `IMPLEMENTATION` (the dual wallet). The script checks `updateNonce()` before
+`UNIVERSAL_ACCOUNT_FACTORY` and `IMPLEMENTATION` (the dual wallet). Set `DEPLOYMENT_NONCE` to select an index
+(default `0`). Reuse the same index and key file to return to that account. The script checks `updateNonce()` before
 signing an installation for a predeployed proxy. The funded key submits the signed installation, then
 funds the new account. Separate UserOperations make a hybrid payment, rotate to leanSPHINCS alone
 after staging the proof, and make a PQ-only payment. The script submits directly to `handleOps` by default

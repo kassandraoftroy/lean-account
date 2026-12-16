@@ -25,28 +25,33 @@ contract LeanAccount is LeanAccountBase {
         if (initialSigners.length != 0) _setInitialSigners(initialSigners);
     }
 
-    /// @notice Check every native claim without writing the signer list in the validation prefix.
-    function verifyInitialFrame(Signer[] calldata initial) external {
+    /// @notice Check the committed signers, index and native claims without storing the list during VERIFY.
+    function verifyInitialFrame(Signer[] calldata initial, uint256 deploymentNonce) external {
         require(msg.sender == FRAME_ENTRY_POINT, NotFrameEntryPoint());
-        _requireInitial(initial);
+        _requireInitial(initial, deploymentNonce);
         _requireClaims(initial, _sigHash());
         _approveFrame();
     }
 
-    /// @notice Anyone can record the exact initial list after deployment, including after payment approval.
-    function initializeProxy(Signer[] calldata initial) external {
-        _requireInitial(initial);
+    /// @notice Anyone can supply the committed list and index after deployment, including after payment approval.
+    ///         Only the signer list is stored.
+    function initializeProxy(Signer[] calldata initial, uint256 deploymentNonce) external {
+        _requireInitial(initial, deploymentNonce);
         if (_signers().length == 0) _replaceSigners(initial);
     }
 
-    function _requireInitial(Signer[] memory initial) private view {
+    function _requireInitial(Signer[] memory initial, uint256 deploymentNonce) private view {
+        _requireActivationOpen();
+        require(FACTORY.getAddress(initial, deploymentNonce) == address(this), WrongInitialSigners());
+    }
+
+    function _requireActivationOpen() private view {
         // A rotation or migration permanently closes activation, even if the original keys return.
         require(updateNonce() == 0, AlreadyInitialized());
         require(ERC1967Utils.getImplementation() == IMPLEMENTATION && !_isDelegated(), NotPortableAccount());
-        require(FACTORY.getAddress(initial) == address(this), WrongInitialSigners());
     }
 
-    /// @notice The proxy address commits to the complete ordered signer list. Delivery is permissionless.
+    /// @notice The proxy address binds the ordered initial signers and deployment index. Delivery is permissionless.
     function migrationHash(address account, address target, bytes calldata initData, uint256 deadline)
         public
         view
@@ -63,8 +68,10 @@ contract LeanAccount is LeanAccountBase {
         external
     {
         require(block.timestamp <= deadline, InvalidAuthorization());
+        _requireActivationOpen();
+        // At update nonce zero, initializeProxy already checked the stored list and index against this address.
         Signer[] memory current = _signers();
-        _requireInitial(current);
+        require(current.length != 0, NoSigners());
         bytes32 hash = migrationHash(address(this), target, initData, deadline);
         require(SignerValidation.validate(current, signatures, hash) == 0, InvalidAuthorization());
         // Setup sees the account itself as caller, regardless of who submitted the authorization.
