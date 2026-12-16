@@ -29,7 +29,7 @@ contract Counter {
 }
 
 /// What the tests share: the contracts as script/Deploy.s.sol deploys them, under an EntryPoint v0.9
-/// (lib/account-abstraction), and the two signers of a default account, Alice's.
+/// (lib/account-abstraction), and the one signer of a default account: Alice's two keys under AllOf.
 abstract contract Setup is Test {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
 
@@ -47,6 +47,7 @@ abstract contract Setup is Test {
     address internal frameHelper;
     IVerifier leanSphincsVerifier;
     IVerifier ecdsaVerifier;
+    IVerifier allOf;
     LeanAccountWith4337 implementation;
     UniversalAccountFactory factory;
     LeanAccount initialImplementation;
@@ -72,6 +73,7 @@ abstract contract Setup is Test {
         vm.etch(leanSphincsProof, _deploy(FrameCode.LEAN_SPHINCS_PROOF).code);
         ecdsaVerifier = DefaultVerifiers.ECDSA;
         leanSphincsVerifier = DefaultVerifiers.LEAN_SPHINCS;
+        allOf = DefaultVerifiers.ALL_OF;
         leanSphincs = LeanSphincsVerifier(address(leanSphincsVerifier)).leanSphincs();
         implementation = new LeanAccountWith4337(entryPoint, frameHelper);
         counter = new Counter();
@@ -102,7 +104,33 @@ abstract contract Setup is Test {
         return abi.encodePacked(r, s, v);
     }
 
-    /// The `signature` of a user operation: each signature after its length on 2 bytes.
+    /// A leanSphincs signature as its verifier takes it: the public key, then the signature.
+    function _sphincs(LeanSphincsSigner.Key memory key, bytes32 hash) internal pure returns (bytes memory) {
+        return abi.encodePacked(_publicKey(key), key.sign(hash, 0));
+    }
+
+    /// The `signature` of a user operation: the index of the signer that signs, then its signature.
+    function _by(uint256 signer, bytes memory signature) internal pure returns (bytes memory) {
+        return abi.encodePacked(uint8(signer), signature);
+    }
+
+    /// One member of an AllOf signer.
+    function _member(IVerifier verifier, bytes memory key) internal pure returns (bytes memory) {
+        return abi.encodePacked(address(verifier), _id(key));
+    }
+
+    /// The signature of an AllOf signer: the number of members, the members, then `signatures`, which is the
+    /// signature of each member after its length on 2 bytes.
+    function _allOf(bytes memory members, bytes memory signatures) internal pure returns (bytes memory) {
+        return abi.encodePacked(uint8(members.length / 52), members, signatures);
+    }
+
+    /// The signer that is all of `members`.
+    function _allOfSigner(bytes memory members) internal view returns (IPortableAccountCore.Signer memory) {
+        return IPortableAccountCore.Signer({id: keccak256(members), config: 0, authenticator: address(allOf)});
+    }
+
+    /// Each signature after its length on 2 bytes: what an AllOf signer takes from its members.
     function _pack(bytes memory a) internal pure returns (bytes memory) {
         return abi.encodePacked(uint16(a.length), a);
     }
@@ -115,13 +143,22 @@ abstract contract Setup is Test {
         return abi.encodePacked(uint16(a.length), a, uint16(b.length), b, uint16(c.length), c);
     }
 
-    /// Both signatures of a default account, of the key `ecdsaKey` and of `key`.
+    /// The signature of the one signer of a default account: both signatures, of the key `ecdsaKey` and of `key`.
     function _hybrid(uint256 ecdsaKey, LeanSphincsSigner.Key memory key, bytes32 hash)
         internal
-        pure
+        view
         returns (bytes memory)
     {
-        return _pack(_ecdsa(ecdsaKey, hash), key.sign(hash, 0));
+        return _by(0, _hybridProof(ecdsaKey, key, hash));
+    }
+
+    /// The same without the signer's index: a proof of possession of that signer.
+    function _hybridProof(uint256 ecdsaKey, LeanSphincsSigner.Key memory key, bytes32 hash)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return _allOf(_members(vm.addr(ecdsaKey), key), _pack(_ecdsa(ecdsaKey, hash), _sphincs(key, hash)));
     }
 
     // ------------------------------------------------------------------ accounts
@@ -132,6 +169,11 @@ abstract contract Setup is Test {
         returns (IPortableAccountCore.Signer[] memory)
     {
         return DefaultVerifiers.hybridSigners(owner, key.pkSeed, key.pkRoot);
+    }
+
+    /// The members of that signer: `owner`'s ECDSA key, then `key`.
+    function _members(address owner, LeanSphincsSigner.Key memory key) internal view returns (bytes memory) {
+        return DefaultVerifiers.hybridMembers(owner, key.pkSeed, key.pkRoot);
     }
 
     function _leanSphincsSigners(bytes18 seed, bytes18 root)
@@ -161,16 +203,26 @@ abstract contract Setup is Test {
         return _create(_hybridSigners(alice, key));
     }
 
+    /// A single key as a signer. `key` is what the tests hold of it: see _id.
     function _signer(IVerifier verifier, bytes memory key) internal pure returns (IPortableAccountCore.Signer memory) {
-        return IPortableAccountCore.Signer({verifier: verifier, key: key});
+        return IPortableAccountCore.Signer({id: _id(key), config: 0, authenticator: address(verifier)});
+    }
+
+    /// The id of a key: an address of 20 bytes in a word, the hash of a leanSphincs public key of 36 bytes,
+    /// and anything else as it is, cut or padded with zeros to a word.
+    function _id(bytes memory key) internal pure returns (bytes32) {
+        if (key.length == 20) return bytes32(uint256(uint160(bytes20(key))));
+        if (key.length == 36) return keccak256(key);
+        return bytes32(key);
     }
 
     function _assertSigners(IPortableAccountCore account, IPortableAccountCore.Signer[] memory expected) internal view {
         IPortableAccountCore.Signer[] memory signers = account.signers();
         assertEq(signers.length, expected.length, "the number of signers");
         for (uint256 i = 0; i < expected.length; i++) {
-            assertEq(address(signers[i].verifier), address(expected[i].verifier), "a verifier");
-            assertEq(signers[i].key, expected[i].key, "a key");
+            assertEq(signers[i].authenticator, expected[i].authenticator, "an authenticator");
+            assertEq(signers[i].id, expected[i].id, "an id");
+            assertEq(signers[i].config, expected[i].config, "a config");
         }
     }
 

@@ -8,7 +8,7 @@ import {IPortableAccountCore as Core} from "./interfaces/IPortableAccountCore.so
 
 /// @notice Creates portable accounts at the same address on chains with matching deployments.
 /// @dev Every proxy starts on LeanAccount. The ordered signer list determines the salt.
-///      The signers can choose any compatible destination without changing the address.
+///      Any one signer can choose any compatible destination without changing the address.
 contract UniversalAccountFactory {
     LeanAccount public immutable initialImplementation;
     bytes32 private immutable PROXY_HASH;
@@ -46,12 +46,12 @@ contract UniversalAccountFactory {
         address target,
         bytes calldata initData,
         uint256 deadline,
-        bytes calldata signatures
+        bytes calldata signature
     ) external returns (address account) {
         bytes32 salt = _salt(initial);
         require(Create2.computeAddress(salt, PROXY_HASH).code.length == 0, Core.AlreadyInitialized());
         account = _create(initial, salt);
-        LeanAccount(payable(account)).migrateSigned(target, initData, deadline, signatures);
+        LeanAccount(payable(account)).migrateSigned(target, initData, deadline, signature);
     }
 
     function _create(Core.Signer[] calldata initial, bytes32 salt) private returns (address account) {
@@ -63,13 +63,12 @@ contract UniversalAccountFactory {
         require(initial.length != 0, Core.NoSigners());
         for (uint256 i; i < initial.length; ++i) {
             Core.Signer calldata signer = initial[i];
-            require(address(signer.verifier).code.length != 0, Core.NotAVerifier(signer.verifier));
-            require(signer.key.length != 0, Core.InvalidKey(signer.verifier, signer.key));
-            bytes32 keyHash = keccak256(signer.key);
+            require(signer.authenticator.code.length != 0, Core.NotAVerifier(signer.authenticator));
+            require(signer.id != 0, Core.InvalidKey(signer.authenticator, signer.id));
             for (uint256 j; j < i; ++j) {
                 require(
-                    address(signer.verifier) != address(initial[j].verifier) || keyHash != keccak256(initial[j].key),
-                    Core.DuplicateSigner(signer.verifier, signer.key)
+                    signer.authenticator != initial[j].authenticator || signer.id != initial[j].id,
+                    Core.DuplicateSigner(signer.authenticator, signer.id)
                 );
             }
         }

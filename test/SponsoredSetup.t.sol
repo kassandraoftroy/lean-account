@@ -62,7 +62,7 @@ contract SponsoredSetupTest is Setup {
             abi.encodeCall(BaseAccount.execute, (address(counter), 0, abi.encodeCall(counter.increment, ())));
         bytes memory authorization = _setupProof(signers);
         (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, authorization, callData);
-        op.signature = _pack(key.sign(digest, 0));
+        op.signature = _by(0, _sphincs(key, digest));
         assertEq(alice.balance, 0);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _handle(op);
@@ -106,7 +106,7 @@ contract SponsoredSetupTest is Setup {
         signers = _leanSphincsSigners(key.pkSeed, key.pkRoot);
         bytes memory callData = abi.encodeCall(IPortableAccountCore.migrate, (address(implementation), ""));
         (op, digest) = _sponsored(signers, _setupProof(signers), callData);
-        op.signature = _pack(key.sign(digest, 0));
+        op.signature = _by(0, _sphincs(key, digest));
     }
 
     function test_sponsoredSetupRequestsRetirementInTheFirstOperation() public {
@@ -128,7 +128,7 @@ contract SponsoredSetupTest is Setup {
         IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](1);
         signers[0] = _signer(ecdsaVerifier, abi.encodePacked(incoming));
         (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, _setupProof(signers), "");
-        op.signature = _pack(_ecdsa(incomingKey, digest));
+        op.signature = _by(0, _ecdsa(incomingKey, digest));
         op.callData = abi.encodeCall(IPortableAccountCore.migrate, (address(implementation), ""));
 
         vm.signAndAttachDelegation(address(implementation), aliceKey);
@@ -156,9 +156,9 @@ contract SponsoredSetupTest is Setup {
         signers[0] = _signer(ecdsaVerifier, abi.encodePacked(alice));
         bytes memory authorization = _setupProof(signers);
         (address other, uint256 otherKey) = makeAddrAndKey("other");
-        signers[0].key = abi.encodePacked(other);
+        signers[0] = _signer(ecdsaVerifier, abi.encodePacked(other));
         (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, authorization, "");
-        op.signature = _pack(_ecdsa(otherKey, digest));
+        op.signature = _by(0, _ecdsa(otherKey, digest));
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         vm.expectRevert(
             abi.encodeWithSelector(
@@ -176,7 +176,7 @@ contract SponsoredSetupTest is Setup {
         IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](1);
         signers[0] = _signer(ecdsaVerifier, abi.encodePacked(makeAddr("new signer")));
         (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, _setupProof(signers), "");
-        op.signature = _pack(_ecdsa(aliceKey, digest));
+        op.signature = _by(0, _ecdsa(aliceKey, digest));
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _expectFailedOp("AA24 signature error");
         _handle(op);
@@ -207,7 +207,8 @@ contract SponsoredSetupTest is Setup {
         string memory typedData = string.concat(
             '{"types":{"EIP712Domain":[{"name":"name","type":"string"},{"name":"version","type":"string"},',
             '{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],',
-            '"Signer":[{"name":"verifier","type":"address"},{"name":"key","type":"bytes"}],',
+            '"Signer":[{"name":"id","type":"bytes32"},{"name":"config","type":"bytes12"},',
+            '{"name":"authenticator","type":"address"}],',
             '"Initialize4337":[{"name":"implementation","type":"address"},{"name":"signers","type":"Signer[]"}]},',
             '"primaryType":"Initialize4337","domain":{"name":"LeanAccount","version":"1","chainId":',
             vm.toString(block.chainid),
@@ -215,10 +216,10 @@ contract SponsoredSetupTest is Setup {
             vm.toString(alice),
             '"},"message":{"implementation":"',
             vm.toString(address(implementation)),
-            '","signers":[{"verifier":"',
+            '","signers":[{"id":"',
+            vm.toString(signers[0].id),
+            '","config":"0x000000000000000000000000","authenticator":"',
             vm.toString(address(ecdsaVerifier)),
-            '","key":"',
-            vm.toString(signers[0].key),
             '"}]}}'
         );
         assertEq(implementation.sponsoredSetupHash(alice, signers), vm.eip712HashTypedData(typedData));

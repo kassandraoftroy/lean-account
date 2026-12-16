@@ -31,8 +31,9 @@ contract DelegationTest is FrameSetup {
 
     // ------------------------------------------------------------------ helpers
 
-    /// The signers an EOA gives itself by default: its own ECDSA key, then a leanSphincs key.
-    function _signersOf(LeanSphincsSigner.Key memory key) internal view returns (IPortableAccountCore.Signer[] memory) {
+    /// The signer an EOA gives itself by default: AllOf over its own ECDSA key, then a leanSphincs key.
+    function _signersOf(LeanSphincsSigner.Key memory key) internal returns (IPortableAccountCore.Signer[] memory) {
+        _remember(_members(alice, key));
         return _hybridSigners(alice, key);
     }
 
@@ -72,9 +73,7 @@ contract DelegationTest is FrameSetup {
         assertEq(account.signers().length, 0);
 
         vm.expectEmit(alice);
-        emit IPortableAccountCore.SignerAdded(ecdsaVerifier, aliceBytes);
-        vm.expectEmit(alice);
-        emit IPortableAccountCore.SignerAdded(leanSphincsVerifier, _publicKey(key));
+        emit IPortableAccountCore.SignerAdded(signers[0].id, address(allOf), 0);
         vm.prank(alice, alice);
         account.initialize4337(signers);
         _assertSigners(account, signers);
@@ -132,17 +131,18 @@ contract DelegationTest is FrameSetup {
         _initialize(key);
         (, bytes32[] memory writes) = vm.accesses(alice);
         uint256 first = uint256(keccak256(abi.encode(LAYOUT_SLOT)));
-        uint256 longKey = uint256(keccak256(abi.encode(first + 3)));
         for (uint256 i = 0; i < writes.length; i++) {
-            uint256 slot = uint256(writes[i]);
-            // the length of the list; the two slots of each signer; the two words of the 36-byte key
+            // the length of the list; the two slots of the one signer
             assertTrue(
-                writes[i] == LAYOUT_SLOT || (slot >= first && slot < first + 4) || slot == longKey
-                    || slot == longKey + 1,
+                writes[i] == LAYOUT_SLOT || uint256(writes[i]) == first || uint256(writes[i]) == first + 1,
                 "a write elsewhere"
             );
         }
-        assertEq(uint256(vm.load(alice, LAYOUT_SLOT)), 2, "two signers");
+        assertEq(uint256(vm.load(alice, LAYOUT_SLOT)), 1, "one signer");
+        // The id fills the first slot. In the second, the config is the low 12 bytes and the authenticator the
+        // 20 bytes above them.
+        assertEq(vm.load(alice, bytes32(first)), _signersOf(key)[0].id);
+        assertEq(vm.load(alice, bytes32(first + 1)), bytes32(uint256(uint160(address(allOf))) << 96));
         assertEq(vm.load(alice, 0), 0);
     }
 
@@ -158,8 +158,8 @@ contract DelegationTest is FrameSetup {
 
     // ------------------------------------------------------------------ later: the same EOA and frame transactions
 
-    /// The EOA delegates again, to LeanAccountWith4337: its signers are where they were, and its frame transactions
-    /// need the signature of each.
+    /// The EOA delegates again, to LeanAccountWith4337: its signer is where it was, and its frame transactions
+    /// need the claim of each member of that signer.
     function test_theEoaDelegatesAgainAndKeepsItsSigners() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         _delegate(address(implementation));
@@ -197,7 +197,8 @@ contract DelegationTest is FrameSetup {
     // ------------------------------------------------------------------ giving up ECDSA
 
     /// EIP-7851: the account asks the protocol to delegate it to its own code with ECDSA disabled, in a frame
-    /// transaction every signer has signed. Then it removes its ECDSA signer, and is a post-quantum account.
+    /// transaction its signer has approved. Then it replaces that signer with the leanSphincs key alone, and is
+    /// a post-quantum account.
     function test_migrate_thenTheEcdsaSignerIsRemoved() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         _frameEoa(key);
@@ -209,13 +210,14 @@ contract DelegationTest is FrameSetup {
         assertTrue(_self(abi.encodeCall(IPortableAccountCore.migrate, (address(frameCode), ""))));
         assertEq(model.pendingDelegate(alice), address(frameCode), "SETSELFDELEGATE");
 
-        // the signers are what they were: both sign, until the account removes one
+        // the signer is what it was: both keys sign, until the account replaces it
         bytes32 sigHash = _begin(alice);
         _proveLeanSphincs(key, 0, sigHash);
         _verifyReverts(alice, APPROVE_EXECUTION_AND_PAYMENT, _missing(0, SECP256K1_VERIFIER, aliceWord));
         _approved(true, key);
-        assertTrue(_self(abi.encodeCall(LeanAccountBase.setSigners, (_leanSphincsSigners(key.pkSeed, key.pkRoot)))));
-        _assertSigners(account, _leanSphincsSigners(key.pkSeed, key.pkRoot));
+        IPortableAccountCore.Signer[] memory next = _leanSphincsSigners(key.pkSeed, key.pkRoot);
+        assertTrue(_self(abi.encodeCall(LeanAccountBase.setSigners, (next, _each(next)))));
+        _assertSigners(account, next);
 
         _approved(false, key);
         assertTrue(_senderFrame(recipient, 1 ether, ""));
@@ -233,8 +235,8 @@ contract DelegationTest is FrameSetup {
         assertEq(model.pendingDelegate(alice), address(other));
     }
 
-    /// ECDSA is disabled for ever: not by anyone but the account, not in a transaction its signers have not all
-    /// signed, and not for a delegate the account could not run.
+    /// ECDSA is disabled for ever: not by anyone but the account, not in a transaction its signer has not
+    /// approved, and not for a delegate the account could not run.
     function test_migrate_refusesWhatWouldLoseTheAccount() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         bytes32 leanSphincsKey = keccak256(_publicKey(key));
@@ -247,18 +249,19 @@ contract DelegationTest is FrameSetup {
         account.migrate(address(frameCode), "");
 
         _initialize(key);
-        // a transaction the leanSphincs key has not signed: one of the ECDSA key, which `verifyFrame` would not
-        // approve, but which that key can still send as an ordinary transaction while it has its authority
+        // a transaction the leanSphincs key has not signed, and one the ECDSA key has not signed: the account
+        // approves neither, so neither reaches a SENDER frame
         bytes32 sigHash = _begin(alice);
         _proveEcdsa(aliceKey, 0, sigHash);
-        vm.prank(alice);
-        vm.expectRevert(_missing(1, leanSphincsProof, leanSphincsKey));
-        account.migrate(address(frameCode), "");
-        // and one the ECDSA key has not signed
+        _verifyReverts(alice, APPROVE_EXECUTION_AND_PAYMENT, _missing(1, leanSphincsProof, leanSphincsKey));
         sigHash = _begin(alice);
         _proveLeanSphincs(key, 0, sigHash);
+        _verifyReverts(alice, APPROVE_EXECUTION_AND_PAYMENT, _missing(0, SECP256K1_VERIFIER, aliceWord));
+        // an ordinary transaction, which the ECDSA key can still send while it has its authority: the frame
+        // instruction halts
+        model.end();
         vm.prank(alice);
-        vm.expectRevert(_missing(0, SECP256K1_VERIFIER, aliceWord));
+        vm.expectRevert(_noTransaction());
         account.migrate(address(frameCode), "");
 
         _approved(true, key);
@@ -297,11 +300,12 @@ contract DelegationTest is FrameSetup {
         vm.prank(alice, alice);
         vm.expectRevert(LeanAccountBase.FrameInstructionFailed.selector);
         account.migrate{gas: 500_000}(address(implementation), "");
-        assertEq(account.signers().length, 2);
+        assertEq(account.signers().length, 1);
+        bytes memory members = _members(alice, key);
 
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert(LeanAccountBase.FrameInstructionFailed.selector);
-        account.verifyFrame{gas: 500_000}();
+        account.verifyFrame{gas: 500_000}(0, members);
     }
 
     /// The code is not an account: it has no signers, and takes none.

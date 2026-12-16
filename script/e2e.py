@@ -2,8 +2,8 @@
 """Install a wallet by signed relay, then use it through ERC-4337.
 
     1. the funder relays a signed migration from LeanAccount to LeanAccountWith4337
-    2. the account makes a payment with both signatures
-    3. both current signers authorize rotation to leanSphincs alone during validation
+    2. the account makes a payment with both signatures, which its one AllOf key needs
+    3. that key authorizes rotation to the leanSphincs key alone during validation
     4. a payment with the leanSphincs signature alone
 
 After setup, each user operation goes to BUNDLER_URL if set. Otherwise, or if the bundler refuses it,
@@ -41,8 +41,12 @@ FACTORY = os.environ.get("UNIVERSAL_ACCOUNT_FACTORY") or sys.exit("UNIVERSAL_ACC
 IMPLEMENTATION = os.environ.get("IMPLEMENTATION") or sys.exit("IMPLEMENTATION is not set")
 BUNDLER = os.environ.get("BUNDLER_URL")
 # Deploy.s.sol checks these addresses and their code against DefaultVerifiers.sol.
-ECDSA = "0x23e5Ad19B7b2055D7e4c8E30cf84364C5cf1914E"
-LEAN_SPHINCS = "0x14108D0C9aFbce4767a9d86702165e3f268Fe407"
+ECDSA = "0x8A6D9307693b0eDF1F5338FD879D23b733CD8408"
+LEAN_SPHINCS = "0x2f15aD84cff3598fd4B4Ff4a8bEffbF110DF918a"
+ALL_OF = "0x83d1e77c2dDFB51B4a29ac5362953f81d7cdD07a"
+# A signer: id, config, authenticator.
+SIGNERS = "(bytes32,bytes12,address)[]"
+NO_CONFIG = "0x" + "00" * 12
 OP = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)"
 USER_OPERATION_EVENT = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f"
 GWEI = 10**9
@@ -89,37 +93,49 @@ class Account:
         self.owner = cast("wallet", "address", "--private-key", self.owner_key)
         print("the leanSphincs key (standard profile): about a minute...", flush=True)
         self.pk, self.sk = sphincs.keygen(bytes.fromhex(state["seed"][2:]), sphincs.STANDARD)
-        self.initial = "[(%s,%s),(%s,0x%s)]" % (ECDSA, self.owner, LEAN_SPHINCS, self.pk.hex())
-        self.address = call(FACTORY, "getAddress((address,bytes)[])(address)", self.initial)
+        # The id of an ECDSA key is its address in a word. The id of a leanSphincs key is the hash of the public key.
+        self.pq_id = cast("keccak", "0x" + self.pk.hex())
+        # A member of an AllOf key is authenticator (20 bytes) || id (32 bytes). The id of the key is their hash.
+        self.members = (bytes.fromhex(ECDSA[2:]) + bytes(12) + bytes.fromhex(self.owner[2:])
+                        + bytes.fromhex(LEAN_SPHINCS[2:]) + bytes.fromhex(self.pq_id[2:]))
+        self.initial = "[(%s,%s,%s)]" % (cast("keccak", "0x" + self.members.hex()), NO_CONFIG, ALL_OF)
+        self.address = call(FACTORY, "getAddress(%s)(address)" % SIGNERS, self.initial)
 
     def implementation(self):
         if cast("code", self.address, "--rpc-url", RPC) == "0x":
             return None
         return call(self.address, "implementation()(address)").lower()
 
-    def signer_count(self):
-        return len(json.loads(call(self.address, "signers()((address,bytes)[])", "--json"))[0])
+    def signers(self):
+        return call(self.address, "signers()(%s)" % SIGNERS).lower()
+
+    def has_signers(self):
+        return "0x" in self.signers()
+
+    def hybrid(self):
+        """The account still has its AllOf key of both keys."""
+        return ALL_OF.lower() in self.signers()
 
     def activate(self, current):
         if current is not None and int(call(self.address, "updateNonce()(uint256)").split()[0]) != 0:
             sys.exit("signed installation closed after a rotation or migration, use the active wallet to migrate")
-        print("1. authorizing installation with both signers...", flush=True)
+        print("1. authorizing installation with both keys...", flush=True)
         deadline = str(int(cast("block", "latest", "-f", "timestamp", "--rpc-url", RPC)) + 3600)
         setup = (IMPLEMENTATION, "0x", deadline)
         digest = call(self.initial_implementation, "migrationHash(address,address,bytes,uint256)(bytes32)",
                       self.address, *setup)
         signatures = self.signatures(digest, both=True)
         if current is None:
-            args = (FACTORY, "createAndMigrate((address,bytes)[],address,bytes,uint256,bytes)", self.initial)
+            args = (FACTORY, "createAndMigrate(%s,address,bytes,uint256,bytes)" % SIGNERS, self.initial)
         else:
             # A proxy can be deployed from the signer commitment before the keys are published.
-            if self.signer_count() == 0:
-                cast("send", self.address, "initializeProxy((address,bytes)[])", self.initial,
+            if not self.has_signers():
+                cast("send", self.address, "initializeProxy(%s)" % SIGNERS, self.initial,
                      "--private-key", FUNDER_KEY, "--rpc-url", RPC)
             args = (self.address, "migrateSigned(address,bytes,uint256,bytes)")
         receipt = json.loads(cast("send", *args, *setup, signatures, "--private-key", FUNDER_KEY,
                                   "--rpc-url", RPC, "--json"))
-        if int(receipt["status"], 16) != 1 or self.implementation() != IMPLEMENTATION.lower() or self.signer_count() != 2:
+        if int(receipt["status"], 16) != 1 or self.implementation() != IMPLEMENTATION.lower() or not self.hybrid():
             sys.exit("wallet installation failed")
         print("  wallet installed by relay transaction %s" % receipt["transactionHash"])
 
@@ -139,25 +155,28 @@ class Account:
         digest, prefix = user_op_hash, b""
         if update:
             epoch = call(self.address, "updateNonce()(uint256)").split()[0]
-            digest = call(IMPLEMENTATION, "validationUpdateHash(address,uint256,(address,bytes)[],bytes32,bytes)(bytes32)",
+            digest = call(IMPLEMENTATION, "validationUpdateHash(address,uint256,%s,bytes32,bytes)(bytes32)" % SIGNERS,
                           self.address, epoch, self.initial, user_op_hash, "0x" + update.hex())
             prefix = b"BL01" + len(update).to_bytes(4, "big") + update
         fields["signature"] = self.signatures(digest, both, prefix)
         return user_op_hash, packed(fields["signature"]), fields
 
-    def signatures(self, digest, both, prefix=b""):
-        signatures = []
-        if both:
-            # r || s || v, of the hash itself
-            signatures.append(bytes.fromhex(cast("wallet", "sign", "--no-hash", digest,
-                                                 "--private-key", self.owner_key)[2:]))
-        # leanSphincs signs the 36 bytes hash || 0x00000000
+    def pq_proof(self, digest):
+        """The public key, then the leanSphincs signature of the 36 bytes hash || 0x00000000."""
         message = bytes.fromhex(digest[2:]) + bytes(4)
         signature = sphincs.sign(self.sk, message)
         assert sphincs.verify(self.pk, message, signature)
-        signatures.append(signature)
-        # each signature after its length on 2 bytes
-        return "0x" + (prefix + b"".join(len(s).to_bytes(2, "big") + s for s in signatures)).hex()
+        return self.pk + signature
+
+    def signatures(self, digest, both, prefix=b""):
+        proof = self.pq_proof(digest)
+        if both:
+            # r || s || v, of the hash itself
+            ecdsa = bytes.fromhex(cast("wallet", "sign", "--no-hash", digest, "--private-key", self.owner_key)[2:])
+            # AllOf: the number of members, the members, then each member's proof after its length on 2 bytes
+            proof = bytes([2]) + self.members + b"".join(len(s).to_bytes(2, "big") + s for s in (ecdsa, proof))
+        # The account has one signer either way: its index, then its proof.
+        return "0x" + (prefix + bytes([0]) + proof).hex()
 
 
 PRE_VERIFICATION_GAS = 450_000
@@ -234,21 +253,21 @@ def main():
 
     recipient = os.environ.get("RECIPIENT") or funder
     pay = cast("calldata", "execute(address,uint256,bytes)", recipient, "100000000000000", "0x")
-    if account.signer_count() == 2:
+    if account.hybrid():
         send(account, "2. a payment of 0.0001 ether, with both signatures", pay, 400_000, 150_000, True)
-        signers = "[(%s,0x%s)]" % (LEAN_SPHINCS, account.pk.hex())
-        digest = call(account.address, "setSignersHash((address,bytes)[])(bytes32)", signers)
-        proof = sphincs.sign(account.sk, bytes.fromhex(digest[2:]) + bytes(4))
+        signers = "[(%s,%s,%s)]" % (account.pq_id, NO_CONFIG, LEAN_SPHINCS)
+        digest = call(account.address, "setSignersHash(%s)(bytes32)" % SIGNERS, signers)
+        proof = account.pq_proof(digest)
         # Put the proposed signer's proof in a separate transaction to keep the UserOperation below 8 KiB.
-        cast("send", account.address, "proveSigners4337((address,bytes)[],bytes[])", signers,
+        cast("send", account.address, "proveSigners4337(%s,bytes[])" % SIGNERS, signers,
              "[0x%s]" % proof.hex(), "--private-key", FUNDER_KEY, "--rpc-url", RPC)
         # A zero migration target keeps the current implementation. Empty proofs use the staged proof.
-        rotate = cast("abi-encode", "rotate((address,bytes)[],bytes[])", signers, "[]")
-        send(account, "3. the account removes its ECDSA signer", "0x", 499_999, UPDATE_CALL_GAS, True,
-             update=bytes(20) + bytes.fromhex(rotate[2:]))
-        assert account.signer_count() == 1
+        rotate = cast("abi-encode", "rotate(%s,bytes[])" % SIGNERS, signers, "[]")
+        send(account, "3. the account replaces its key of both keys with the leanSphincs key", "0x", 499_999,
+             UPDATE_CALL_GAS, True, update=bytes(20) + bytes.fromhex(rotate[2:]))
+        assert not account.hybrid()
     send(account, "4. a payment of 0.0001 ether with the leanSphincs signature alone", pay, 400_000, 150_000, False)
-    print("\nthe signers of the account now: %s" % call(account.address, "signers()((address,bytes)[])"))
+    print("\nthe signers of the account now: %s" % account.signers())
 
 
 if __name__ == "__main__":

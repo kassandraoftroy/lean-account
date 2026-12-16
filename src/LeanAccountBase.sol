@@ -4,12 +4,12 @@ pragma solidity ^0.8.28;
 import {TokenCallbackHandler} from "account-abstraction/accounts/callback/TokenCallbackHandler.sol";
 import {IPortableImplementation} from "./interfaces/IPortableImplementation.sol";
 import {SIGNER_STORAGE} from "./interfaces/IPortableAccountCore.sol";
-import {IVerifier} from "./interfaces/IVerifier.sol";
 import {PortableAccountCore} from "./PortableAccountCore.sol";
 import {FrameCode} from "./libraries/FrameCode.sol";
 import {IFrameVerifier} from "./interfaces/IFrameVerifier.sol";
 
-/// Shared Frames validation, signer rotation, delegated EOA setup and migration.
+/// Shared Frames validation, signer rotation, delegated EOA setup and migration. Any one signer of the list
+/// approves a transaction.
 abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementation, TokenCallbackHandler {
     address internal constant FRAME_ENTRY_POINT = address(0xaa);
     uint256 private constant TXPARAM_SIG_HASH = 0x08;
@@ -18,16 +18,12 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     uint256 private constant FRAMEPARAM_STATUS = 0x05;
     uint256 private constant FRAMEPARAM_ALLOWED_SCOPE = 0x06;
 
-    struct Claim {
-        address verifier;
-        bytes32 key;
-    }
-
     address public immutable frameHelper;
 
     error NotFrameEntryPoint();
     error FrameInstructionFailed();
-    error MissingClaim(uint256 signer, address frameVerifier, bytes32 key);
+    error MissingClaim(uint256 claim, address frameVerifier, bytes32 key);
+    error InvalidData();
     error NothingToApprove();
     error UpdateFailed();
 
@@ -37,22 +33,30 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     }
 
     /// @notice In the same atomic batch as EOA delegation, prove each incoming key in a self-call.
-    function initialize(Signer[] calldata initial) external onlySelf {
+    ///         `data[i]` is what the authenticator of `initial[i]` needs to name its claims.
+    function initialize(Signer[] calldata initial, bytes[] calldata data) external onlySelf {
         _requireUninitialized();
         require(_isDelegated(), NotPortableAccount());
-        _setFrameSigners(initial, _sigHash());
+        _setFrameSigners(initial, data);
     }
 
-    /// @notice Replace the signer list in a self-call. The same transaction must prove claims under every
-    ///         current signer and every proposed signer, even when execution has already been approved.
-    function setSigners(Signer[] calldata signers_) external onlySelf {
-        _setFrameSigners(signers_, _requireCurrentClaims());
+    /// @notice Replace the signer list in a self-call of a frame transaction, which one current signer has
+    ///         approved. The same transaction must prove the claims of every signer that joins the list.
+    ///         `data[i]` is what the authenticator of `signers_[i]` needs to name its claims. A signer that
+    ///         stays needs none.
+    function setSigners(Signer[] calldata signers_, bytes[] calldata data) external onlySelf {
+        _rotate(signers_, data);
     }
 
-    /// @notice Rotate and migrate in one SENDER self-call. All current and proposed signers must
-    ///         prove claims for the same transaction. The destination must accept the new list.
-    function setSignersAndMigrate(Signer[] calldata next, address target, bytes calldata initData) external onlySelf {
-        _setFrameSigners(next, _requireCurrentClaims());
+    /// @notice Rotate and migrate in one SENDER self-call. Every signer that joins the list must prove its
+    ///         claims in the same transaction. The destination must accept the new list.
+    function setSignersAndMigrate(
+        Signer[] calldata next,
+        bytes[] calldata data,
+        address target,
+        bytes calldata initData
+    ) external onlySelf {
+        _rotate(next, data);
         _migrate(target, initData);
     }
 
@@ -74,14 +78,19 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     }
 
     function _authorizeMigration() internal virtual override onlySelf {
-        // A legacy EOA can still originate a self-call. Require the active policy as well.
-        if (_isDelegated()) _requireCurrentClaims();
+        // A legacy EOA can still originate a self-call. Require a frame transaction as well: there the account
+        // calls itself only after a signer has approved, and anywhere else the instruction halts.
+        if (_isDelegated()) _sigHash();
     }
 
-    /// @notice Approve execution, payment, or both, as requested by the current frame.
-    function verifyFrame() external {
+    /// @notice Approve execution, payment, or both, as requested by the current frame. `signer` is the index
+    ///         of the one signer whose claims the transaction proves, and `data` is what its authenticator
+    ///         needs to name them: nothing for a single key, the members for AllOf.
+    function verifyFrame(uint256 signer, bytes calldata data) external {
         require(msg.sender == FRAME_ENTRY_POINT, NotFrameEntryPoint());
-        _requireCurrentClaims();
+        Signer[] storage list = _signers();
+        require(signer < list.length, NoSigners());
+        _requireClaims(list[signer], data, _sigHash());
         _approveFrame();
     }
 
@@ -92,14 +101,25 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         _approve(scope);
     }
 
-    /// @notice Resolve a signer's Frames claim through its verifier. A valid claim has a nonzero verifier and key.
-    function frameClaim(IVerifier verifier, bytes memory key)
+    /// @notice Resolve a signer's Frames claims through its authenticator. No claims means the signer, or the
+    ///         data given for it, is not supported.
+    function frameClaims(Signer memory signer, bytes memory data)
         public
         view
-        returns (address frameVerifier, bytes32 frameKey)
+        returns (IFrameVerifier.Claim[] memory claims)
     {
-        (bool ok, bytes memory answer) = address(verifier).staticcall(abi.encodeCall(IFrameVerifier.frameClaim, (key)));
-        if (ok && answer.length == 64) return abi.decode(answer, (address, bytes32));
+        (, claims) = _frameClaims(signer, data);
+    }
+
+    /// @dev An authenticator that does not answer with a list, even an empty one, has no Frames support.
+    function _frameClaims(Signer memory signer, bytes memory data)
+        private
+        view
+        returns (bool answered, IFrameVerifier.Claim[] memory claims)
+    {
+        (bool ok, bytes memory answer) = signer.authenticator
+            .staticcall(abi.encodeCall(IFrameVerifier.frameClaims, (abi.encodePacked(signer.id), data)));
+        if (ok && answer.length >= 64) return (true, abi.decode(answer, (IFrameVerifier.Claim[])));
     }
 
     function _setInitialSigners(Signer[] memory list) internal {
@@ -107,50 +127,62 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         _replaceSigners(list);
     }
 
-    /// @dev Resolve each adapter once. The claims checked for uniqueness are the ones we authorize.
-    function _checkSigners(Signer[] memory list) internal view returns (Claim[] memory claims) {
+    function _checkSigners(Signer[] memory list) internal view {
         require(list.length != 0, NoSigners());
-        claims = new Claim[](list.length);
         for (uint256 i; i < list.length; ++i) {
             Signer memory signer = list[i];
-            (address verifier, bytes32 key) = _checkKey(signer.verifier, signer.key);
-            bytes32 keyHash = keccak256(signer.key);
+            _checkKey(signer);
             for (uint256 j; j < i; ++j) {
                 require(
-                    address(signer.verifier) != address(list[j].verifier) || keyHash != keccak256(list[j].key),
-                    DuplicateSigner(signer.verifier, signer.key)
+                    signer.authenticator != list[j].authenticator || signer.id != list[j].id,
+                    DuplicateSigner(signer.authenticator, signer.id)
                 );
-                require(verifier != claims[j].verifier || key != claims[j].key, DuplicateFrameClaim(verifier, key));
             }
-            claims[i] = Claim(verifier, key);
         }
     }
 
-    function _checkKey(IVerifier verifier, bytes memory key)
-        internal
-        view
-        virtual
-        returns (address frameVerifier, bytes32 frameKey)
-    {
-        require(address(verifier).code.length != 0, NotAVerifier(verifier));
-        (frameVerifier, frameKey) = frameClaim(verifier, key);
-        require(frameVerifier != address(0) && frameKey != bytes32(0), InvalidKey(verifier, key));
+    /// @dev The data a signer needs to name its claims is not known here, so the claims are resolved when the
+    ///      signer is used. Here its authenticator has to answer for the id. It reverts for an id that is not
+    ///      its own.
+    function _checkKey(Signer memory signer) internal view virtual {
+        require(signer.authenticator.code.length != 0, NotAVerifier(signer.authenticator));
+        (bool answered,) = _frameClaims(signer, "");
+        require(answered && signer.id != 0 && signer.config == 0, InvalidKey(signer.authenticator, signer.id));
     }
 
-    function _setFrameSigners(Signer[] memory list, bytes32 sigHash) internal {
-        _requireClaims(list, sigHash);
+    function _isSigner(Signer memory signer) internal view returns (bool) {
+        Signer[] storage current = _signers();
+        for (uint256 i; i < current.length; ++i) {
+            Signer storage other = current[i];
+            if (other.id == signer.id && other.authenticator == signer.authenticator && other.config == signer.config) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// @dev An uninitialized proxy has no list to rotate: its address still commits to the initial one.
+    function _rotate(Signer[] calldata list, bytes[] calldata data) private {
+        require(_signers().length != 0, NoSigners());
+        _setFrameSigners(list, data);
+    }
+
+    function _setFrameSigners(Signer[] calldata list, bytes[] calldata data) internal {
+        _checkSigners(list);
+        require(data.length == list.length, InvalidData());
+        bytes32 sigHash = _sigHash();
+        for (uint256 i; i < list.length; ++i) {
+            if (!_isSigner(list[i])) _requireClaims(list[i], data[i], sigHash);
+        }
         _replaceSigners(list);
     }
 
-    function _requireCurrentClaims() internal returns (bytes32 sigHash) {
-        sigHash = _sigHash();
-        _requireClaims(_signers(), sigHash);
-    }
-
-    function _requireClaims(Signer[] memory list, bytes32 sigHash) internal {
-        Claim[] memory claims = _checkSigners(list);
+    /// @dev Every claim the signer's authenticator names must hold for this transaction.
+    function _requireClaims(Signer memory signer, bytes memory data, bytes32 sigHash) internal {
+        IFrameVerifier.Claim[] memory claims = frameClaims(signer, data);
+        require(signer.config == 0 && claims.length != 0, InvalidKey(signer.authenticator, signer.id));
         for (uint256 i; i < claims.length; ++i) {
-            Claim memory claim = claims[i];
+            IFrameVerifier.Claim memory claim = claims[i];
             require(_hasClaim(claim.verifier, claim.key, sigHash), MissingClaim(i, claim.verifier, claim.key));
         }
     }

@@ -13,6 +13,7 @@ import {LeanAccountBase} from "./LeanAccountBase.sol";
 import {SignerValidation} from "./libraries/SignerValidation.sol";
 
 /// @notice A Frames account with an additional ERC-4337 entry point. Both paths use the same signer list.
+///         A UserOperation signature is the index of one signer on one byte, then that signer's signature.
 contract LeanAccountWith4337 is LeanAccountBase, BaseAccount, IExecution4337 {
     using TransientSlot for *;
 
@@ -25,11 +26,12 @@ contract LeanAccountWith4337 is LeanAccountBase, BaseAccount, IExecution4337 {
         keccak256("ValidationUpdate(bytes4 version,bytes32 state,bytes32 userOpHash,bytes execution)");
     bytes32 private constant PENDING_EXECUTION = keccak256("leanaccount.storage.PendingExecution");
 
-    bytes32 private constant SIGNER_TYPEHASH = keccak256("Signer(address verifier,bytes key)");
+    bytes32 private constant SIGNER_TYPEHASH = keccak256("Signer(bytes32 id,bytes12 config,address authenticator)");
     bytes32 private constant SET_SIGNERS_TYPEHASH =
-        keccak256("SetSigners(Signer[] signers)Signer(address verifier,bytes key)");
-    bytes32 private constant INITIALIZE_TYPEHASH =
-        keccak256("Initialize4337(address implementation,Signer[] signers)Signer(address verifier,bytes key)");
+        keccak256("SetSigners(Signer[] signers)Signer(bytes32 id,bytes12 config,address authenticator)");
+    bytes32 private constant INITIALIZE_TYPEHASH = keccak256(
+        "Initialize4337(address implementation,Signer[] signers)Signer(bytes32 id,bytes12 config,address authenticator)"
+    );
 
     /// @custom:storage-location erc7201:leanaccount.storage.SignerProofs
     struct SignerProofs {
@@ -68,7 +70,7 @@ contract LeanAccountWith4337 is LeanAccountBase, BaseAccount, IExecution4337 {
     }
 
     /// @notice EIP-7702 setup via a sponsored UserOperation. The delegation authorizes code only.
-    ///         The EOA separately signs the initial policy. The incoming signers authorize the UserOperation.
+    ///         The EOA separately signs the initial policy. One incoming signer authorizes the UserOperation.
     function initializeSponsored4337(Signer[] calldata signers_, bytes calldata authorization) external {
         _requireUninitialized();
         require(msg.sender == SENDER_CREATOR, NotInitializer());
@@ -94,17 +96,19 @@ contract LeanAccountWith4337 is LeanAccountBase, BaseAccount, IExecution4337 {
     function proveSigners4337(Signer[] memory signers_, bytes[] calldata proofs) external {
         _checkSigners(signers_);
         bytes32 digest = setSignersHash(signers_);
-        _requireSignerProofs(signers_, proofs, digest);
+        // The current list can change before these proofs are used, so every proposed signer proves here.
+        _requireSignerProofs(signers_, proofs, digest, true);
         _signerProofs().registered[digest] = true;
     }
 
-    /// @notice Replace the signer list via a self-call. The current signers authorize the UserOperation.
-    ///         Pass the new signers' proofs here, or an empty array after registering them separately.
+    /// @notice Replace the signer list via a self-call. One current signer authorizes the UserOperation.
+    ///         Pass one proof per proposed signer here, empty for a signer that stays in the list, or an
+    ///         empty array after registering the proofs separately.
     function setSigners4337(Signer[] memory signers_, bytes[] calldata proofs) external onlySelf {
         _setSigners4337(signers_, proofs);
     }
 
-    /// @notice Use directly as UserOperation callData. The current signers authorize the entire
+    /// @notice Use directly as UserOperation callData. One current signer authorizes the entire
     ///         operation. The proposed signers prove possession as in setSigners4337.
     function setSignersAndMigrate4337(
         Signer[] memory next,
@@ -124,13 +128,13 @@ contract LeanAccountWith4337 is LeanAccountBase, BaseAccount, IExecution4337 {
         if (proofs.length == 0) {
             require(signerProofs.registered[digest], InvalidProof());
         } else {
-            _requireSignerProofs(signers_, proofs, digest);
+            _requireSignerProofs(signers_, proofs, digest, false);
         }
         delete signerProofs.registered[digest];
         _replaceSigners(signers_);
     }
 
-    /// @notice The EIP-712 digest each proposed signer signs to prove possession for this ordered list.
+    /// @notice The EIP-712 digest a proposed signer signs to prove possession for this ordered list.
     function setSignersHash(Signer[] memory signers_) public view returns (bytes32) {
         return _typedDataHash(address(this), keccak256(abi.encode(SET_SIGNERS_TYPEHASH, _hashSigners(signers_))));
     }
@@ -138,14 +142,20 @@ contract LeanAccountWith4337 is LeanAccountBase, BaseAccount, IExecution4337 {
     function _hashSigners(Signer[] memory signers_) private pure returns (bytes32) {
         bytes32[] memory hashes = new bytes32[](signers_.length);
         for (uint256 i = 0; i < hashes.length; ++i) {
-            hashes[i] = keccak256(abi.encode(SIGNER_TYPEHASH, signers_[i].verifier, keccak256(signers_[i].key)));
+            hashes[i] =
+                keccak256(abi.encode(SIGNER_TYPEHASH, signers_[i].id, signers_[i].config, signers_[i].authenticator));
         }
         return keccak256(abi.encodePacked(hashes));
     }
 
-    function _requireSignerProofs(Signer[] memory signers_, bytes[] memory proofs, bytes32 digest) private view {
+    /// @dev A signer that joins the list proves possession. With `all`, so does a signer that is in it.
+    function _requireSignerProofs(Signer[] memory signers_, bytes[] memory proofs, bytes32 digest, bool all)
+        private
+        view
+    {
         require(proofs.length == signers_.length, InvalidProof());
         for (uint256 i = 0; i < signers_.length; ++i) {
+            if (!all && _isSigner(signers_[i])) continue;
             require(SignerValidation.verify(signers_[i], digest, proofs[i]), InvalidProof());
         }
     }
@@ -156,14 +166,12 @@ contract LeanAccountWith4337 is LeanAccountBase, BaseAccount, IExecution4337 {
         }
     }
 
-    function _checkKey(IVerifier verifier, bytes memory key)
-        internal
-        view
-        override
-        returns (address frameVerifier, bytes32 frameKey)
-    {
-        (frameVerifier, frameKey) = super._checkKey(verifier, key);
-        require(verifier.isKey(key), InvalidKey(verifier, key));
+    function _checkKey(Signer memory signer) internal view override {
+        super._checkKey(signer);
+        require(
+            IVerifier(signer.authenticator).isKey(abi.encodePacked(signer.id)),
+            InvalidKey(signer.authenticator, signer.id)
+        );
     }
 
     function _authorizeMigration() internal override {
@@ -196,7 +204,7 @@ contract LeanAccountWith4337 is LeanAccountBase, BaseAccount, IExecution4337 {
         return MessageHashUtils.toTypedDataHash(domain, message);
     }
 
-    /// @dev BL01 || uint32(update.length) || update || length-prefixed signatures.
+    /// @dev BL01 || uint32(update.length) || update || signer index || signature.
     ///      Authenticate every byte before decoding the optional rotation or writing any state.
     function _validateSignature(PackedUserOperation calldata op, bytes32 userOpHash)
         internal

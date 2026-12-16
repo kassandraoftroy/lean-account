@@ -23,7 +23,8 @@ contract AccountBootloaderTest is Setup {
     }
 
     function test_defaultProfileRequiresExactVerifierCode() public {
-        address[3] memory dependencies = [address(ecdsaVerifier), address(leanSphincsVerifier), address(leanSphincs)];
+        address[4] memory dependencies =
+            [address(ecdsaVerifier), address(leanSphincsVerifier), address(leanSphincs), address(allOf)];
         for (uint256 i; i < dependencies.length; ++i) {
             address dependency = dependencies[i];
             bytes memory expected = dependency.code;
@@ -74,7 +75,7 @@ contract AccountBootloaderTest is Setup {
         op.accountGasLimits = bytes32((uint256(200_000) << 128) | 1_000_000);
         op.preVerificationGas = 450_000;
         op.paymasterAndData = paymasterAndData;
-        op.signature = _pack(_ecdsa(ownerKey, entryPoint.getUserOpHash(op)));
+        op.signature = _by(0, _ecdsa(ownerKey, entryPoint.getUserOpHash(op)));
         emit log_named_uint("relayed installation, abi.encode(op) bytes", abi.encode(op).length);
         assertLe(abi.encode(op).length, 8192);
     }

@@ -46,11 +46,11 @@ abstract contract PortableAccountCore is IPortableAccountCore {
         if (layout.signers.length != 0) ++layout.updateNonce;
         for (uint256 i; i < layout.signers.length; ++i) {
             Signer storage signer = layout.signers[i];
-            emit SignerRemoved(signer.verifier, signer.key);
+            emit SignerRemoved(signer.id, signer.authenticator, signer.config);
         }
         layout.signers = list;
         for (uint256 i; i < list.length; ++i) {
-            emit SignerAdded(list[i].verifier, list[i].key);
+            emit SignerAdded(list[i].id, list[i].authenticator, list[i].config);
         }
     }
 
@@ -62,7 +62,7 @@ abstract contract PortableAccountCore is IPortableAccountCore {
         _migrate(target, initData);
     }
 
-    /// @dev The caller must authorize the entire operation under the original signer policy.
+    /// @dev The caller must authorize the entire operation with one signer of the original list.
     ///      An explicit rotation may have already installed a new list for the destination.
     function _migrate(address target, bytes calldata initData) internal virtual {
         require(ERC1967Utils.getImplementation() == IMPLEMENTATION, NotPortableAccount());

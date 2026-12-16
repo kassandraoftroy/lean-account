@@ -63,7 +63,7 @@ contract FrameUpdatesTest is FrameSetup {
         _proveEcdsa(aliceKey, 0, hash);
         _proveEcdsa(bobKey, 0, hash);
         _verify(proxy, APPROVE_EXECUTION_AND_PAYMENT);
-        assertTrue(_senderFrame(proxy, 0, abi.encodeCall(account.setSigners, (next))));
+        assertTrue(_senderFrame(proxy, 0, abi.encodeCall(account.setSigners, (next, _each(next)))));
         assertEq(account.updateNonce(), 1);
         _assertSigners(account, next);
 
@@ -71,9 +71,10 @@ contract FrameUpdatesTest is FrameSetup {
         _proveEcdsa(bobKey, 0, hash);
         _proveEcdsa(aliceKey, 0, hash);
         _verify(proxy, APPROVE_EXECUTION_AND_PAYMENT);
-        bytes memory action = abi.encodeCall(account.setSignersAndMigrate, (initial, address(implementation), ""));
+        bytes memory action =
+            abi.encodeCall(account.setSignersAndMigrate, (initial, _each(initial), address(implementation), ""));
         vm.expectRevert(IPortableAccountCore.NotSelf.selector);
-        account.setSignersAndMigrate(initial, address(implementation), "");
+        account.setSignersAndMigrate(initial, _each(initial), address(implementation), "");
         assertTrue(_senderFrame(proxy, 0, action));
         assertTrue(_guard(proxy, true));
         // Empty calldata reverts at Counter, leaving the preceding signer and wallet updates intact.
@@ -83,7 +84,7 @@ contract FrameUpdatesTest is FrameSetup {
         _assertSigners(account, initial);
     }
 
-    function test_framesOnlyDelegateRequiresBothPoliciesAndRollsBackOnFailedDelegation() public {
+    function test_framesOnlyDelegateRequiresTheApprovalAndTheNewClaimAndRollsBackOnFailedDelegation() public {
         LeanAccountHarness source = new LeanAccountHarness(new IPortableAccountCore.Signer[](0), frameHelper, model);
         _delegate(address(source));
         LeanAccountBase account = LeanAccountBase(payable(alice));
@@ -91,17 +92,22 @@ contract FrameUpdatesTest is FrameSetup {
         IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, original);
         _proved(true, original);
         vm.prank(alice);
-        account.initialize(initial);
+        account.initialize(initial, _each(initial));
         assertEq(account.updateNonce(), 0);
 
         LeanSphincsSigner.Key memory replacement = _key("replacement");
         IPortableAccountCore.Signer[] memory next = _leanSphincsSigners(replacement.pkSeed, replacement.pkRoot);
-        bytes memory action = abi.encodeCall(account.setSignersAndMigrate, (next, address(frameCode), ""));
-        // A legacy EOA can self-call with its ECDSA key. It still needs the original PQ key.
+        bytes memory action = abi.encodeCall(account.setSignersAndMigrate, (next, _each(next), address(frameCode), ""));
+        // Without the original PQ key the account approves no transaction. A legacy EOA can still call itself
+        // with its ECDSA key in an ordinary transaction, where the frame instruction halts.
         _proved(true, replacement);
+        _verifyReverts(
+            alice, APPROVE_EXECUTION_AND_PAYMENT, _missing(1, leanSphincsProof, keccak256(_publicKey(original)))
+        );
+        model.end();
         vm.prank(alice, alice);
-        vm.expectRevert(_missing(1, leanSphincsProof, keccak256(_publicKey(original))));
-        account.setSignersAndMigrate(next, address(frameCode), "");
+        vm.expectRevert(_noTransaction());
+        account.setSignersAndMigrate(next, _each(next), address(frameCode), "");
 
         _proved(true, original);
         _verify(alice, APPROVE_EXECUTION_AND_PAYMENT);

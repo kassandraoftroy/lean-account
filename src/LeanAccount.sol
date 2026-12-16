@@ -25,11 +25,13 @@ contract LeanAccount is LeanAccountBase {
         if (initialSigners.length != 0) _setInitialSigners(initialSigners);
     }
 
-    /// @notice Check every native claim without writing the signer list in the validation prefix.
-    function verifyInitialFrame(Signer[] calldata initial) external {
+    /// @notice Check the native claims of one committed signer without writing the signer list in the
+    ///         validation prefix. `signer` and `data` are those of verifyFrame.
+    function verifyInitialFrame(Signer[] calldata initial, uint256 signer, bytes calldata data) external {
         require(msg.sender == FRAME_ENTRY_POINT, NotFrameEntryPoint());
         _requireInitial(initial);
-        _requireClaims(initial, _sigHash());
+        require(signer < initial.length, NoSigners());
+        _requireClaims(initial[signer], data, _sigHash());
         _approveFrame();
     }
 
@@ -59,14 +61,14 @@ contract LeanAccount is LeanAccountBase {
     }
 
     /// @notice The same authorization works at creation or on a previously deployed bootloader proxy.
-    function migrateSigned(address target, bytes calldata initData, uint256 deadline, bytes calldata signatures)
+    function migrateSigned(address target, bytes calldata initData, uint256 deadline, bytes calldata signature)
         external
     {
         require(block.timestamp <= deadline, InvalidAuthorization());
         Signer[] memory current = _signers();
         _requireInitial(current);
         bytes32 hash = migrationHash(address(this), target, initData, deadline);
-        require(SignerValidation.validate(current, signatures, hash) == 0, InvalidAuthorization());
+        require(SignerValidation.validate(current, signature, hash) == 0, InvalidAuthorization());
         // Setup sees the account itself as caller, regardless of who submitted the authorization.
         this.migrate(target, initData);
     }

@@ -7,7 +7,7 @@ import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOper
 
 import {IVerifier} from "../../src/interfaces/IVerifier.sol";
 import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
-import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
+import {IPortableAccountCore, SIGNER_STORAGE} from "../../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
@@ -41,11 +41,11 @@ contract FrameOnlyTest is FrameSetup {
         vm.prank(sender);
         model.approve(APPROVE_EXECUTION_AND_PAYMENT);
         vm.signAndAttachDelegation(delegate, senderKey);
-        assertTrue(_senderFrame(sender, 0, abi.encodeCall(LeanAccountBase.initialize, (signers))));
+        assertTrue(_senderFrame(sender, 0, abi.encodeCall(LeanAccountBase.initialize, (signers, _each(signers)))));
     }
 
     /// The transaction by which an EOA becomes this account: both claims, the approval of the default code, the
-    /// set-delegate operation, then `initialize` in a SENDER frame.
+    /// set-delegate operation, then `initialize` in a SENDER frame with the members of its signer.
     function _migrate(LeanSphincsSigner.Key memory key)
         internal
         returns (IPortableAccountCore.Signer[] memory signers)
@@ -75,11 +75,9 @@ contract FrameOnlyTest is FrameSetup {
         _proved(true, key);
         _delegate(address(onlyCode));
         vm.expectEmit(alice);
-        emit IPortableAccountCore.SignerAdded(ecdsaVerifier, aliceBytes);
-        vm.expectEmit(alice);
-        emit IPortableAccountCore.SignerAdded(leanSphincsVerifier, _publicKey(key));
+        emit IPortableAccountCore.SignerAdded(signers[0].id, address(allOf), 0);
         vm.prank(alice);
-        account.initialize(signers);
+        account.initialize(signers, _each(signers));
     }
 
     /// An account without ECDSA from the start: one leanSphincs signer.
@@ -108,7 +106,7 @@ contract FrameOnlyTest is FrameSetup {
         _proveLeanSphincs(original, 0, digest);
         _installDelegate(bobEcdsaKey, address(onlyCode), initial);
 
-        bytes memory rotate = abi.encodeCall(LeanAccountBase.setSigners, (updated));
+        bytes memory rotate = abi.encodeCall(LeanAccountBase.setSigners, (updated, _each(updated)));
         digest = _begin(bob);
         _proveLeanSphincs(original, 0, digest);
         _verify(bob, APPROVE_EXECUTION_AND_PAYMENT);
@@ -124,7 +122,7 @@ contract FrameOnlyTest is FrameSetup {
 
         digest = _begin(bob);
         _proveLeanSphincs(original, 0, digest);
-        _verifyReverts(bob, APPROVE_EXECUTION_AND_PAYMENT, _missing(0, leanSphincsProof, keccak256(updated[0].key)));
+        _verifyReverts(bob, APPROVE_EXECUTION_AND_PAYMENT, _missing(0, leanSphincsProof, updated[0].id));
 
         digest = _begin(bob);
         _proveLeanSphincs(replacement, 0, digest);
@@ -168,12 +166,12 @@ contract FrameOnlyTest is FrameSetup {
         _proveLeanSphincs(original, 0, digest);
         _proveLeanSphincs(replacement, 0, digest);
         _verify(dan, APPROVE_EXECUTION_AND_PAYMENT);
-        assertTrue(_senderFrame(dan, 0, abi.encodeCall(LeanAccountBase.setSigners, (next))));
+        assertTrue(_senderFrame(dan, 0, abi.encodeCall(LeanAccountBase.setSigners, (next, _each(next)))));
         assertEq(dan.codehash, codeHash);
         _assertSigners(danAccount, next);
 
         _proveLeanSphincs(original, 0, _begin(dan));
-        _verifyReverts(dan, APPROVE_EXECUTION_AND_PAYMENT, _missing(0, leanSphincsProof, keccak256(next[0].key)));
+        _verifyReverts(dan, APPROVE_EXECUTION_AND_PAYMENT, _missing(0, leanSphincsProof, next[0].id));
         _proveLeanSphincs(replacement, 0, _begin(dan));
         _verify(dan, APPROVE_EXECUTION_AND_PAYMENT);
         // A direct deployment can rotate signers but cannot replace its own code.
@@ -209,7 +207,7 @@ contract FrameOnlyTest is FrameSetup {
         PackedUserOperation memory op = _pay(carterAccount, 1 ether);
         assertEq(op.sender, carter);
         assertEq(op.initCode.length, 0);
-        op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
+        op.signature = _by(0, _sphincs(key, entryPoint.getUserOpHash(op)));
         _handle(op);
         assertEq(recipient.balance, 1 ether);
 
@@ -220,7 +218,8 @@ contract FrameOnlyTest is FrameSetup {
         _assertSigners(carterAccount, initial);
     }
 
-    /// A signer of a third scheme: the account needs the claim that scheme's verifier names.
+    /// A signer of a third scheme: it joins the list with the claim that scheme's verifier names, and signs alone
+    /// with that claim.
     function test_anAccountWithASignerOfAThirdScheme() public {
         address proofVerifier = address(new AcceptsEverything());
         ThirdScheme third = new ThirdScheme(proofVerifier);
@@ -234,19 +233,23 @@ contract FrameOnlyTest is FrameSetup {
         bytes32 sigHash = _begin(alice);
         _proveEcdsa(aliceKey, 0, sigHash);
         vm.prank(alice);
-        vm.expectRevert(_missing(1, proofVerifier, thirdKey));
-        account.initialize(signers);
+        vm.expectRevert(_missing(0, proofVerifier, thirdKey));
+        account.initialize(signers, new bytes[](2));
 
         model.proofFrame(proofVerifier, thirdKey, 0, "");
         vm.prank(alice);
-        account.initialize(signers);
+        account.initialize(signers, new bytes[](2));
         _assertSigners(account, signers);
 
         sigHash = _begin(alice);
         _proveEcdsa(aliceKey, 0, sigHash);
-        _verifyReverts(alice, APPROVE_EXECUTION_AND_PAYMENT, _missing(1, proofVerifier, thirdKey));
-        model.proofFrame(proofVerifier, thirdKey, 0, "");
+        _verifyReverts(alice, APPROVE_EXECUTION_AND_PAYMENT, 1, "", _missing(0, proofVerifier, thirdKey));
         _verify(alice, APPROVE_EXECUTION_AND_PAYMENT);
+
+        _begin(alice);
+        model.proofFrame(proofVerifier, thirdKey, 0, "");
+        _verifyReverts(alice, APPROVE_EXECUTION_AND_PAYMENT, _missing(0, SECP256K1_VERIFIER, aliceWord));
+        _verify(alice, APPROVE_EXECUTION_AND_PAYMENT, 1, "");
     }
 
     // ------------------------------------------------------------------ what initialize refuses
@@ -260,7 +263,7 @@ contract FrameOnlyTest is FrameSetup {
         for (uint256 i = 0; i < callers.length; i++) {
             vm.prank(callers[i]);
             vm.expectRevert(IPortableAccountCore.NotSelf.selector);
-            account.initialize(signers);
+            account.initialize(signers, _each(signers));
         }
         assertEq(account.signers().length, 0);
     }
@@ -270,14 +273,17 @@ contract FrameOnlyTest is FrameSetup {
         IPortableAccountCore.Signer[] memory signers = _migrate(key);
         vm.prank(alice);
         vm.expectRevert(IPortableAccountCore.AlreadyInitialized.selector);
-        account.initialize(signers);
+        account.initialize(signers, _each(signers));
     }
 
-    /// A key that has not signed the transaction is not made a signer: the account would be lost with it.
-    function test_initialize_needsTheClaimOfEverySigner() public {
+    /// A key that has not signed the transaction is not made a signer: the account would be lost with it. The
+    /// default signer joins with the claims of both its members.
+    function test_initialize_needsEveryClaimOfASignerThatJoins() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         bytes memory publicKey = _publicKey(key);
         IPortableAccountCore.Signer[] memory signers = _hybridSigners(alice, key);
+        bytes[] memory data = new bytes[](1);
+        data[0] = _members(alice, key);
         _delegate(address(onlyCode));
 
         // the ECDSA claim alone
@@ -285,19 +291,25 @@ contract FrameOnlyTest is FrameSetup {
         _proveEcdsa(aliceKey, 0, sigHash);
         vm.prank(alice);
         vm.expectRevert(_missing(1, leanSphincsProof, keccak256(publicKey)));
-        account.initialize(signers);
+        account.initialize(signers, data);
 
         // the leanSphincs claim alone
         _proved(false, key);
         vm.prank(alice);
         vm.expectRevert(_missing(0, SECP256K1_VERIFIER, aliceWord));
-        account.initialize(signers);
+        account.initialize(signers, data);
 
         // the claim of another leanSphincs key
         _proved(true, _key("bob"));
         vm.prank(alice);
         vm.expectRevert(_missing(1, leanSphincsProof, keccak256(publicKey)));
-        account.initialize(signers);
+        account.initialize(signers, data);
+
+        // both claims, without the members that name them
+        _proved(true, key);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.InvalidKey.selector, address(allOf), signers[0].id));
+        account.initialize(signers, new bytes[](1));
 
         assertEq(account.signers().length, 0);
     }
@@ -306,50 +318,82 @@ contract FrameOnlyTest is FrameSetup {
         LeanSphincsSigner.Key memory key = _key("alice");
         _proved(true, key);
         _delegate(address(onlyCode));
+        bytes4 invalidKey = IPortableAccountCore.InvalidKey.selector;
 
         // none
         vm.prank(alice);
         vm.expectRevert(IPortableAccountCore.NoSigners.selector);
-        account.initialize(new IPortableAccountCore.Signer[](0));
+        account.initialize(new IPortableAccountCore.Signer[](0), new bytes[](0));
 
-        // an ECDSA key that is not 20 bytes
-        IPortableAccountCore.Signer[] memory signers = _hybridSigners(alice, key);
-        signers[0].key = abi.encodePacked(alice, uint8(0));
+        // an ECDSA id that is not an address in a word
+        IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](2);
+        signers[0] = _signer(ecdsaVerifier, aliceBytes);
+        signers[1] = _signer(leanSphincsVerifier, _publicKey(key));
+        signers[0].id = bytes32(bytes20(alice));
         vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.InvalidKey.selector, ecdsaVerifier, signers[0].key));
-        account.initialize(signers);
+        vm.expectRevert(abi.encodeWithSelector(invalidKey, ecdsaVerifier, signers[0].id));
+        account.initialize(signers, new bytes[](2));
+
+        // a config, which this account does not define
+        signers[0] = _signer(ecdsaVerifier, aliceBytes);
+        signers[0].config = bytes12(uint96(1));
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(invalidKey, ecdsaVerifier, aliceWord));
+        account.initialize(signers, new bytes[](2));
 
         // the same signer twice
-        signers = _hybridSigners(alice, key);
+        signers[0] = _signer(ecdsaVerifier, aliceBytes);
         signers[1] = signers[0];
         vm.prank(alice);
-        vm.expectRevert(
-            abi.encodeWithSelector(IPortableAccountCore.DuplicateSigner.selector, ecdsaVerifier, aliceBytes)
-        );
-        account.initialize(signers);
+        vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.DuplicateSigner.selector, ecdsaVerifier, aliceWord));
+        account.initialize(signers, new bytes[](2));
 
         // a scheme without a verifier for frame transactions
-        signers = _hybridSigners(alice, key);
-        signers[1].verifier = IVerifier(address(counter));
+        signers[1] = _signer(leanSphincsVerifier, _publicKey(key));
+        signers[1].authenticator = address(counter);
         vm.prank(alice);
-        vm.expectRevert(
-            abi.encodeWithSelector(IPortableAccountCore.InvalidKey.selector, signers[1].verifier, signers[1].key)
-        );
-        account.initialize(signers);
+        vm.expectRevert(abi.encodeWithSelector(invalidKey, counter, signers[1].id));
+        account.initialize(signers, new bytes[](2));
 
-        // A scheme with a proof verifier but a zero claim key.
+        // A scheme with a proof verifier but a zero id.
         ThirdScheme third = new ThirdScheme(address(new AcceptsEverything()));
         signers[1] = _signer(third, abi.encode(bytes32(0)));
         vm.prank(alice);
-        vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.InvalidKey.selector, third, signers[1].key));
-        account.initialize(signers);
+        vm.expectRevert(abi.encodeWithSelector(invalidKey, third, bytes32(0)));
+        account.initialize(signers, new bytes[](2));
+
+        // data for another number of signers
+        signers[1] = _signer(leanSphincsVerifier, _publicKey(key));
+        vm.prank(alice);
+        vm.expectRevert(LeanAccountBase.InvalidData.selector);
+        account.initialize(signers, new bytes[](1));
+
+        // data for a key that takes none
+        bytes[] memory data = new bytes[](2);
+        data[0] = hex"00";
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(invalidKey, ecdsaVerifier, aliceWord));
+        account.initialize(signers, data);
 
         assertEq(account.signers().length, 0);
     }
 
+    /// What the code accepts when an account migrates to it: keys their authenticators answer for. It refuses
+    /// an id its authenticator does not take. It cannot look inside a key of several members, whose members
+    /// travel with each use.
+    function test_checkSigners() public {
+        assertEq(onlyCode.checkSigners(_hybridSigners(alice, _key("alice"))), SIGNER_STORAGE);
+        IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](1);
+        signers[0] = _signer(ecdsaVerifier, aliceBytes);
+        assertEq(onlyCode.checkSigners(signers), SIGNER_STORAGE);
+        signers[0].id = bytes32(bytes20(alice));
+        vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.InvalidKey.selector, ecdsaVerifier, signers[0].id));
+        onlyCode.checkSigners(signers);
+    }
+
     // ------------------------------------------------------------------ the VERIFY frame
 
-    function test_verifyFrame_needsEverySigner() public {
+    function test_verifyFrame_needsEveryMemberOfTheSigner() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         _migrate(key);
 
@@ -366,11 +410,12 @@ contract FrameOnlyTest is FrameSetup {
         _migrate(key);
         _proved(true, key);
         model.verifyFrame(APPROVE_EXECUTION_AND_PAYMENT);
+        bytes memory members = _members(alice, key);
         vm.expectRevert(LeanAccountBase.NotFrameEntryPoint.selector);
-        account.verifyFrame();
+        account.verifyFrame(0, members);
         vm.prank(alice);
         vm.expectRevert(LeanAccountBase.NotFrameEntryPoint.selector);
-        account.verifyFrame();
+        account.verifyFrame(0, members);
     }
 
     function test_verifyFrame_withoutSignersOrFlags() public {
@@ -442,11 +487,15 @@ contract FrameOnlyTest is FrameSetup {
         vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.InvalidImplementation.selector, delegated));
         account.migrate(delegated, "");
 
-        // a transaction that does not prove every claim
+        // a transaction that does not prove every claim of the signer: the account does not approve it
         bytes32 sigHash = _begin(alice);
         _proveEcdsa(aliceKey, 0, sigHash);
+        _verifyReverts(alice, APPROVE_EXECUTION_AND_PAYMENT, _missing(1, leanSphincsProof, keccak256(_publicKey(key))));
+
+        // a call outside a frame transaction: the frame instruction halts
+        model.end();
         vm.prank(alice);
-        vm.expectRevert(_missing(1, leanSphincsProof, keccak256(_publicKey(key))));
+        vm.expectRevert(_noTransaction());
         account.migrate(address(frameCode), "");
 
         assertEq(model.pendingDelegate(alice), address(0));

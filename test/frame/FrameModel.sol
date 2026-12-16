@@ -63,8 +63,14 @@ contract FrameModel {
         previousStatus = updated ? 1 : 0;
     }
 
+    /// What follows is no frame transaction: every instruction halts, as in a transaction of another type.
+    function end() external {
+        inTransaction = false;
+    }
+
     /// Decode the same helper inputs the account sends to FrameHelper.yul.
     function instruction(bytes calldata input) external view returns (bytes32) {
+        require(inTransaction, Invalid("not a frame transaction"));
         uint8 op = uint8(input[0]);
         uint256 param = uint256(bytes32(input[1:33]));
         if (op == 1) {

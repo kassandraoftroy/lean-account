@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {IVerifier} from "./IVerifier.sol";
-
 // ERC-7201 namespace shared by the bootloader, deployed proxies and delegated EOAs.
 // keccak256(abi.encode(uint256(keccak256("leanaccount.storage.LeanAccount")) - 1)) & ~bytes32(uint256(0xff))
 bytes32 constant SIGNER_STORAGE = 0x5c08e982f7811d8b28e0836222868ad6f68ac86c2eb628c4952fc30085a29b00;
 
-/// @notice One ordered, nonempty list. Every signer must authorize a change of implementation.
+/// @notice One ordered, nonempty list of keys. Each key controls the account on its own. A policy over several
+///         keys, such as "all of them", is an authenticator that holds them as one key (see AllOf).
 ///         The list lives at the account address and survives migration, including any prior rotations.
 interface IPortableAccountCore {
+    /// @notice One key. `authenticator` is the verifier contract that checks its signatures, and `id` names the
+    ///         key under that contract: an address in a word, or the hash of a public key or of a key set.
+    ///         `config` is 12 bytes for the account to read. The accounts here define no value for it and
+    ///         accept only zero.
     struct Signer {
-        IVerifier verifier;
-        bytes key;
+        bytes32 id;
+        bytes12 config;
+        address authenticator;
     }
 
     /// @custom:storage-location erc7201:leanaccount.storage.LeanAccount
@@ -21,16 +25,15 @@ interface IPortableAccountCore {
         uint256 updateNonce;
     }
 
-    event SignerAdded(IVerifier indexed verifier, bytes key);
-    event SignerRemoved(IVerifier indexed verifier, bytes key);
+    event SignerAdded(bytes32 indexed id, address indexed authenticator, bytes12 config);
+    event SignerRemoved(bytes32 indexed id, address indexed authenticator, bytes12 config);
     event Migrated(address indexed implementation);
 
     error AlreadyInitialized();
     error NoSigners();
-    error NotAVerifier(IVerifier verifier);
-    error InvalidKey(IVerifier verifier, bytes key);
-    error DuplicateSigner(IVerifier verifier, bytes key);
-    error DuplicateFrameClaim(address frameVerifier, bytes32 frameKey);
+    error NotAVerifier(address authenticator);
+    error InvalidKey(address authenticator, bytes32 id);
+    error DuplicateSigner(address authenticator, bytes32 id);
     error NotSelf();
     error InvalidImplementation(address implementation);
     error NotPortableAccount();

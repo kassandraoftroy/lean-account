@@ -36,7 +36,7 @@ contract UpdatesTest is Setup {
 
         IPortableAccountCore.Signer[] memory next = _leanSphincsSigners(key.pkSeed, key.pkRoot);
         bytes[] memory proofs = new bytes[](1);
-        proofs[0] = key.sign(account.setSignersHash(next), 0);
+        proofs[0] = _sphincs(key, account.setSignersHash(next));
         PackedUserOperation memory op = _selfOp(account, abi.encodeCall(account.setSigners4337, (next, proofs)));
         op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
         _handle(op);
@@ -44,7 +44,7 @@ contract UpdatesTest is Setup {
 
         LeanAccount target = new LeanAccount(new IPortableAccountCore.Signer[](0), frameHelper);
         op = _op(proxy, "", abi.encodeCall(IPortableAccountCore.migrate, (address(target), "")));
-        op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
+        op.signature = _by(0, _sphincs(key, entryPoint.getUserOpHash(op)));
         _handle(op);
         assertEq(account.implementation(), address(target));
         assertEq(account.updateNonce(), 3);
@@ -64,7 +64,8 @@ contract UpdatesTest is Setup {
         PackedUserOperation memory op = _op(address(account), "", action);
 
         bytes32 hash = entryPoint.getUserOpHash(op);
-        op.signature = _pack(_ecdsa(aliceKey, hash));
+        // One member of the current signer is not that signer.
+        op.signature = _by(0, _allOf(_members(alice, key), _pack(_ecdsa(aliceKey, hash))));
         _expectFailedOp("AA24 signature error");
         _handle(op);
         op.signature = _hybrid(aliceKey, key, hash);
@@ -79,7 +80,7 @@ contract UpdatesTest is Setup {
         assertEq(account.implementation(), address(target));
         _assertSigners(account, next);
         op = _pay(account, 1 ether);
-        op.signature = _pack(_ecdsa(bobKey, entryPoint.getUserOpHash(op)));
+        op.signature = _by(0, _ecdsa(bobKey, entryPoint.getUserOpHash(op)));
         _handle(op);
         assertEq(recipient.balance, 1 ether);
         assertEq(account.updateNonce(), 2);
@@ -91,7 +92,7 @@ contract UpdatesTest is Setup {
         LeanSphincsSigner.Key memory replacement = _key("replacement");
         IPortableAccountCore.Signer[] memory next = _leanSphincsSigners(replacement.pkSeed, replacement.pkRoot);
         bytes[] memory proofs = new bytes[](1);
-        proofs[0] = replacement.sign(account.setSignersHash(next), 0);
+        proofs[0] = _sphincs(replacement, account.setSignersHash(next));
         account.proveSigners4337(next, proofs);
         assertEq(account.updateNonce(), 0);
 

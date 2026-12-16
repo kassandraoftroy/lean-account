@@ -5,6 +5,7 @@ import {console} from "forge-std/console.sol";
 import {LeanSphincs} from "lean-sphincs/LeanSphincs.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {DefaultVerifiers} from "../src/libraries/DefaultVerifiers.sol";
+import {AllOf} from "../src/verifiers/AllOf.sol";
 import {EcdsaVerifier} from "../src/verifiers/EcdsaVerifier.sol";
 import {LeanSphincsVerifier} from "../src/verifiers/LeanSphincsVerifier.sol";
 import {FrameDeployment} from "./DeployFrames.s.sol";
@@ -24,10 +25,12 @@ contract Deploy is FrameDeployment {
         address sphincs = _create2(type(LeanSphincs).creationCode);
         address adapter =
             _create2(abi.encodePacked(type(LeanSphincsVerifier).creationCode, abi.encode(sphincs, address(0x81a3))));
+        address allOf = _create2(type(AllOf).creationCode);
         vm.stopBroadcast();
         require(ecdsa == address(DefaultVerifiers.ECDSA), "unexpected EcdsaVerifier address");
         require(sphincs == DefaultVerifiers.LEAN_SPHINCS_EVM, "unexpected LeanSphincs address");
         require(adapter == address(DefaultVerifiers.LEAN_SPHINCS), "unexpected LeanSphincsVerifier address");
+        require(allOf == address(DefaultVerifiers.ALL_OF), "unexpected AllOf address");
         DefaultVerifiers.checkCode();
     }
 
@@ -47,6 +50,7 @@ contract Deploy is FrameDeployment {
         console.log("LeanSphincs        ", DefaultVerifiers.LEAN_SPHINCS_EVM);
         console.log("LeanSphincsVerifier", address(DefaultVerifiers.LEAN_SPHINCS));
         console.log("EcdsaVerifier      ", address(DefaultVerifiers.ECDSA));
+        console.log("AllOf              ", address(DefaultVerifiers.ALL_OF));
         if (accountWith4337 == address(0)) console.log("Skipped LeanAccountWith4337: no EntryPoint v0.9");
         else console.log("LeanAccountWith4337", accountWith4337);
     }

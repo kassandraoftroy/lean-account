@@ -26,7 +26,7 @@ contract Validation4337Test is Setup {
     }
 
     function _sign(PackedUserOperation memory op, bytes memory update) private view {
-        op.signature = _updateSignature(update, _pack(_ecdsa(aliceKey, _digest(op, update))));
+        op.signature = _updateSignature(update, _by(0, _ecdsa(aliceKey, _digest(op, update))));
     }
 
     function _expectRejection(uint256 index, bytes memory reason) private {
@@ -73,7 +73,7 @@ contract Validation4337Test is Setup {
         bytes memory update = abi.encodePacked(address(implementation));
         bytes32 digest =
             target.validationUpdateHash(address(account), 1, initial, entryPoint.getUserOpHash(ops[1]), update);
-        ops[1].signature = _updateSignature(update, _pack(_ecdsa(aliceKey, digest)));
+        ops[1].signature = _updateSignature(update, _by(0, _ecdsa(aliceKey, digest)));
         _expectRejection(1, abi.encodeWithSelector(LeanAccountWith4337.PendingExecution.selector));
         vm.prank(bundler, bundler);
         entryPoint.handleOps(ops, beneficiary);
@@ -92,7 +92,7 @@ contract Validation4337Test is Setup {
         LeanSphincsSigner.Key memory replacement = _key("after");
         Core.Signer[] memory next = _leanSphincsSigners(replacement.pkSeed, replacement.pkRoot);
         bytes[] memory proofs = new bytes[](1);
-        proofs[0] = replacement.sign(account.setSignersHash(next), 0);
+        proofs[0] = _sphincs(replacement, account.setSignersHash(next));
         account.proveSigners4337(next, proofs);
 
         PackedUserOperation memory op = _pay(account, 20 ether);
@@ -112,7 +112,7 @@ contract Validation4337Test is Setup {
         op.signature = _hybrid(aliceKey, original, entryPoint.getUserOpHash(op));
         _expectFailedOp("AA24 signature error");
         _handle(op);
-        op.signature = _pack(replacement.sign(entryPoint.getUserOpHash(op), 0));
+        op.signature = _by(0, _sphincs(replacement, entryPoint.getUserOpHash(op)));
         _handle(op);
         assertEq(recipient.balance, 1 ether);
         vm.prank(address(account));
@@ -203,7 +203,7 @@ contract Validation4337Test is Setup {
         bytes32 wrongSource = other.validationUpdateHash(op.sender, 0, _list(alice), hash, update);
         bytes32[4] memory invalid = [wrongNonce, wrongList, wrongSource, hash];
         for (uint256 i; i < invalid.length; ++i) {
-            op.signature = _updateSignature(update, _pack(_ecdsa(aliceKey, invalid[i])));
+            op.signature = _updateSignature(update, _by(0, _ecdsa(aliceKey, invalid[i])));
             _expectFailedOp("AA24 signature error");
             _handle(op);
         }
@@ -251,7 +251,7 @@ contract Validation4337Test is Setup {
         LeanAccountWith4337 target = new LeanAccountWith4337(entryPoint, frameHelper);
         PackedUserOperation[] memory ops = new PackedUserOperation[](2);
         ops[0] = _pay(account, 1 ether);
-        ops[0].signature = _pack(_ecdsa(aliceKey, entryPoint.getUserOpHash(ops[0])));
+        ops[0].signature = _by(0, _ecdsa(aliceKey, entryPoint.getUserOpHash(ops[0])));
         ops[1] = _op(address(account), "", "");
         ops[1].nonce = 1;
         _sign(ops[1], abi.encodePacked(address(target)));

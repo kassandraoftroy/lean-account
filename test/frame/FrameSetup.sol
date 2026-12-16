@@ -5,6 +5,7 @@ import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {Setup} from "../utils/Setup.sol";
 import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
+import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {FrameModel, LeanAccountWith4337Harness, Secp256k1VerifierModel} from "./FrameModel.sol";
 
 /// Runs the account and proof verifiers with Frame instructions supplied by the test model.
@@ -45,8 +46,14 @@ abstract contract FrameSetup is Setup {
         _proveLeanSphincs(key, 0, sigHash);
     }
 
-    function _missing(uint256 signer, address verifier, bytes32 key) internal pure returns (bytes memory) {
-        return abi.encodeWithSelector(LeanAccountBase.MissingClaim.selector, signer, verifier, key);
+    /// The claim at `claim` among those of the signer that signs is missing.
+    function _missing(uint256 claim, address verifier, bytes32 key) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(LeanAccountBase.MissingClaim.selector, claim, verifier, key);
+    }
+
+    /// A frame instruction outside a frame transaction halts.
+    function _noTransaction() internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(FrameModel.Invalid.selector, "not a frame transaction");
     }
 
     /// A new frame transaction of `sender`, and its signature hash.
@@ -65,27 +72,69 @@ abstract contract FrameSetup is Setup {
     }
 
     /// The PROOF frame of a leanSphincs signature of `hash`: the proof verifier, the hash of the public key, and
-    /// the public key then the signature.
+    /// the public key then the signature. It keeps the members of Alice's default signer with this key, so
+    /// that _verify can give them.
     function _proveLeanSphincs(LeanSphincsSigner.Key memory key, bytes32 message, bytes32 hash) internal {
+        _remember(_members(alice, key));
         bytes memory publicKey = _publicKey(key);
         model.proofFrame(
             leanSphincsProof, keccak256(publicKey), message, abi.encodePacked(publicKey, key.sign(hash, 0))
         );
     }
 
-    /// The VERIFY frame of `account`, with these flags.
+    /// The members of the AllOf signers the tests use, by the id of the signer.
+    mapping(bytes32 id => bytes members) membersOf;
+
+    /// What the VERIFY frame of `account` gives for its first signer.
+    function _dataOf(address account) internal view returns (bytes memory) {
+        return _first(LeanAccountBase(payable(account)).signers());
+    }
+
+    /// What the first signer of `list` needs to name its claims: the members when it is an AllOf signer that
+    /// _remember has seen, and nothing otherwise.
+    function _first(IPortableAccountCore.Signer[] memory list) internal view returns (bytes memory) {
+        if (list.length == 0) return "";
+        return membersOf[list[0].id];
+    }
+
+    /// The same for every signer of `list`.
+    function _each(IPortableAccountCore.Signer[] memory list) internal view returns (bytes[] memory data) {
+        data = new bytes[](list.length);
+        for (uint256 i; i < list.length; ++i) {
+            data[i] = membersOf[list[i].id];
+        }
+    }
+
+    /// Keep the members of an AllOf signer for _verify.
+    function _remember(bytes memory members) internal returns (bytes memory) {
+        membersOf[keccak256(members)] = members;
+        return members;
+    }
+
+    /// The VERIFY frame of `account`, with these flags, by its first signer.
     function _verify(address account, uint256 flags) internal {
+        _verify(account, flags, 0, _dataOf(account));
+    }
+
+    /// The VERIFY frame of `account`, with these flags, by the signer at `signer`.
+    function _verify(address account, uint256 flags, uint256 signer, bytes memory data) internal {
         model.verifyFrame(flags);
         vm.prank(FRAME_ENTRY_POINT);
-        LeanAccount(payable(account)).verifyFrame();
+        LeanAccount(payable(account)).verifyFrame(signer, data);
     }
 
     /// The VERIFY frame of `account` reverts: the transaction is invalid.
     function _verifyReverts(address account, uint256 flags, bytes memory err) internal {
+        _verifyReverts(account, flags, 0, _dataOf(account), err);
+    }
+
+    function _verifyReverts(address account, uint256 flags, uint256 signer, bytes memory data, bytes memory err)
+        internal
+    {
         model.verifyFrame(flags);
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert(err);
-        LeanAccount(payable(account)).verifyFrame();
+        LeanAccount(payable(account)).verifyFrame(signer, data);
     }
 
     function _verifyReverts(address account, uint256 flags, bytes4 err) internal {
