@@ -40,7 +40,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
 
     bytes32 private constant SIGNER_PROOFS_SLOT = 0xf26fd53e346e694f41e619ed16958c68358c9274890e9adcecad906f76beb100;
 
-    IEntryPoint public immutable entryPoint;
+    IEntryPoint private immutable ENTRY_POINT;
     address private immutable SENDER_CREATOR;
 
     error NotFromEntryPoint(address msgSender, address entity, address entryPoint);
@@ -51,13 +51,8 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
     error PendingExecution();
     error UnsupportedExecution();
 
-    modifier onlyEntryPoint() {
-        require(msg.sender == address(entryPoint), NotFromEntryPoint(msg.sender, address(this), address(entryPoint)));
-        _;
-    }
-
     constructor(IEntryPoint entryPoint_, address frameHelper_) LeanAccountBase(frameHelper_) {
-        entryPoint = entryPoint_;
+        ENTRY_POINT = entryPoint_;
         // Avoid a call back into the EntryPoint during validation (ERC-7562).
         SENDER_CREATOR = address(entryPoint_.senderCreator());
     }
@@ -93,16 +88,24 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
         return _typedDataHash(account, message);
     }
 
-    function getNonce() external view returns (uint256) {
-        return entryPoint.getNonce(address(this), 0);
+    function entryPoint() public view returns (IEntryPoint) {
+        return ENTRY_POINT;
+    }
+
+    function getNonce() public view virtual returns (uint256) {
+        return ENTRY_POINT.getNonce(address(this), 0);
+    }
+
+    function _requireFromEntryPoint() internal view {
+        require(msg.sender == address(ENTRY_POINT), NotFromEntryPoint(msg.sender, address(this), address(ENTRY_POINT)));
     }
 
     /// @inheritdoc IAccount
     function validateUserOp(PackedUserOperation calldata op, bytes32 userOpHash, uint256 missingAccountFunds)
         external
-        onlyEntryPoint
         returns (uint256 validationData)
     {
+        _requireFromEntryPoint();
         validationData = _validateSignature(op, userOpHash);
         // The EntryPoint checks the nonce and enforces the prefund.
         if (missingAccountFunds != 0) LowLevelCall.callNoReturn(msg.sender, missingAccountFunds, "");
@@ -130,7 +133,8 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
         bytes[] calldata proofs,
         address target,
         bytes calldata initData
-    ) external onlyEntryPoint {
+    ) external {
+        _requireFromEntryPoint();
         _setSigners4337(next, proofs);
         _migrate(target, initData);
     }
@@ -185,16 +189,16 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
     }
 
     function _authorizeMigration() internal override {
-        if (msg.sender != address(entryPoint)) super._authorizeMigration();
+        if (msg.sender != address(ENTRY_POINT)) super._authorizeMigration();
     }
 
     /// @dev The EntryPoint authenticates the UserOperation before the ERC-7821 batch runs.
     function _erc7821AuthorizedExecutor(address caller, bytes32, bytes calldata) internal view override returns (bool) {
-        return caller == address(entryPoint);
+        return caller == address(ENTRY_POINT);
     }
 
     function supportsExecution4337(address caller, bytes4 selector) external view returns (bool) {
-        return caller == address(entryPoint) && selector == ERC7821.execute.selector;
+        return caller == address(ENTRY_POINT) && selector == ERC7821.execute.selector;
     }
 
     /// @notice Call on the source implementation with the current nonce and ordered list.
@@ -220,7 +224,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
 
     /// @dev BL01 || uint32(update.length) || update || length-prefixed signatures.
     ///      Authenticate every byte before decoding the optional rotation or writing any state.
-    function _validateSignature(PackedUserOperation calldata op, bytes32 userOpHash) private returns (uint256) {
+    function _validateSignature(PackedUserOperation calldata op, bytes32 userOpHash) internal returns (uint256) {
         bytes calldata sig = op.signature;
         Signer[] memory current = _signers();
         if (sig.length >= 4 && bytes4(sig[:4]) == UPDATE_VERSION) {
