@@ -3,9 +3,10 @@ pragma solidity ^0.8.28;
 
 import {Test, Vm} from "forge-std/Test.sol";
 import {EntryPoint} from "account-abstraction/core/EntryPoint.sol";
-import {BaseAccount} from "account-abstraction/core/BaseAccount.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
+import {Execution} from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
+import {IERC7821} from "@openzeppelin/contracts/interfaces/draft-IERC7821.sol";
 
 import {Deploy, ENTRY_POINT_V09} from "../../script/Deploy.s.sol";
 import {IVerifier} from "../../src/interfaces/IVerifier.sol";
@@ -35,6 +36,7 @@ abstract contract Setup is Test {
 
     uint256 constant LEAN_SPHINCS_SIGNATURE = 5646;
     uint256 constant ECDSA_SIGNATURE = 65;
+    bytes32 constant BATCH_MODE = bytes32(bytes1(0x01));
     string constant KAT = "test/fixtures/kat.json";
 
     /// ZeroDev's ECDSA stub, also used by Pimlico's SimpleAccount.
@@ -205,17 +207,27 @@ abstract contract Setup is Test {
         op.gasFees = bytes32((uint256(1 gwei) << 128) | 2 gwei);
     }
 
+    function _batch(Execution[] memory calls) internal pure returns (bytes memory) {
+        return abi.encodeCall(IERC7821.execute, (BATCH_MODE, abi.encode(calls)));
+    }
+
+    function _singleCall(address target, uint256 value, bytes memory data) internal pure returns (bytes memory) {
+        Execution[] memory calls = new Execution[](1);
+        calls[0] = Execution(target, value, data);
+        return _batch(calls);
+    }
+
     /// A user operation by which the account calls itself.
     function _selfOp(LeanAccountWith4337 account, bytes memory call)
         internal
         view
         returns (PackedUserOperation memory)
     {
-        return _op(address(account), "", abi.encodeCall(BaseAccount.execute, (address(account), 0, call)));
+        return _op(address(account), "", _singleCall(address(account), 0, call));
     }
 
     function _pay(LeanAccountWith4337 account, uint256 amount) internal view returns (PackedUserOperation memory) {
-        return _op(address(account), "", abi.encodeCall(BaseAccount.execute, (recipient, amount, "")));
+        return _op(address(account), "", _singleCall(recipient, amount, ""));
     }
 
     function _updateSignature(bytes memory update, bytes memory signatures) internal pure returns (bytes memory) {

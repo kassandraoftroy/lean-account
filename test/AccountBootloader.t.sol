@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {BaseAccount} from "account-abstraction/core/BaseAccount.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {TestPaymasterAcceptAll} from "account-abstraction/test/TestPaymasterAcceptAll.sol";
@@ -73,7 +72,7 @@ contract AccountBootloaderTest is Setup {
         Core.Signer[] memory relaySigners = new Core.Signer[](1);
         relaySigners[0] = _signer(ecdsaVerifier, abi.encodePacked(owner));
         address relayer = address(_create(relaySigners));
-        op = _op(relayer, "", abi.encodeCall(BaseAccount.execute, (address(factory), 0, install)));
+        op = _op(relayer, "", _singleCall(address(factory), 0, install));
         // Signature verification for Alice and proxy deployment happen in execution.
         op.accountGasLimits = bytes32((uint256(200_000) << 128) | 1_000_000);
         op.preVerificationGas = 450_000;

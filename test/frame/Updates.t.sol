@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {BaseAccount} from "account-abstraction/core/BaseAccount.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
@@ -149,7 +148,7 @@ contract FrameUpdatesTest is FrameSetup {
 
         proofs[0] = _ecdsa(bobKey, digest);
         vm.prank(alice, alice);
-        vm.expectPartialRevert(BaseAccount.NotFromEntryPoint.selector);
+        vm.expectPartialRevert(LeanAccountWith4337.NotFromEntryPoint.selector);
         account.setSignersAndMigrate4337(next, proofs, address(implementation), "");
         assertEq(account.updateNonce(), 0);
         _assertSigners(account, initial);

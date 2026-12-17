@@ -173,7 +173,7 @@ the relay's operation. Check the operation result and installed code even if the
 Alice's own first UserOperation can still use nonce zero.
 
 The [relay tests](test/AccountBootloader.t.sol) encode a hybrid installation inside an ECDSA-only sender's
-UserOperation in 7,104 bytes, or 7,168 with the test paymaster. A second leanSPHINCS proof for the outer
+UserOperation in 7,296 bytes, or 7,360 with the test paymaster. A second leanSPHINCS proof for the outer
 sender would exceed the [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562#limitations) 8,192-byte limit.
 These measurements do not establish public bundler acceptance.
 
@@ -358,6 +358,13 @@ list, emit signer events and advance the same update nonce.
 
 ### ERC-4337
 
+For application calls, set UserOperation `callData` to
+[`execute(bytes32,bytes)`](https://eips.ethereum.org/EIPS/eip-7821) on `LeanAccountWith4337`.
+Only its EntryPoint can execute a batch. Use `bytes32(bytes1(0x01))` for the atomic batch mode
+and `abi.encode(calls)` for an array of `(address target, uint256 value, bytes callData)` tuples.
+Use a one-element array for a single call. A zero target calls the account itself.
+Check `supportsExecutionMode(mode)` before signing. The wallet does not support `opData`.
+
 Each signer signs the EntryPoint's `userOpHash` for ordinary operations or the
 [validation update digest](#validation-updates-on-erc-4337) for mandatory changes. Both bind the chain,
 account and EntryPoint. Encode a two-byte big-endian length and signature per signer in `signers()` order.
@@ -414,8 +421,8 @@ also inspect and bind the update bytes.
 A migration checks the destination against the resulting signers. With empty `callData`, any compatible
 portable destination can be installed, including a Frames-only wallet. A follow-up application requires
 the destination to accept the EntryPoint and selector via
-[`supportsExecution4337`](src/interfaces/IExecution4337.sol). The dual wallet accepts
-`execute` and `executeBatch`. A transient flag blocks later validation updates for the same account once
+[`supportsExecution4337`](src/interfaces/IExecution4337.sol). For `LeanAccountWith4337`, use the
+[ERC-7821 batch](#erc-4337) above. A transient flag blocks later validation updates for the same account once
 a call is pending in the bundle. This prevents a second update from redirecting the first call.
 Third-party wallets accepting the handoff must work immediately with the shared signers and reject
 later validation updates while the account's transient slot `keccak256("leanaccount.storage.PendingExecution")`

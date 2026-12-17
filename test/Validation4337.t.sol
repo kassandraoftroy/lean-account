@@ -2,9 +2,9 @@
 pragma solidity ^0.8.28;
 
 import {EntryPoint} from "account-abstraction/core/EntryPoint.sol";
-import {BaseAccount} from "account-abstraction/core/BaseAccount.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
+import {Execution} from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
 import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
@@ -125,9 +125,10 @@ contract Validation4337Test is Setup {
         (address bob, uint256 bobKey) = makeAddrAndKey("bob");
         Core.Signer[] memory next = _list(bob);
         bytes[] memory proofs = new bytes[](1);
-        BaseAccount.Call[] memory calls = new BaseAccount.Call[](1);
-        calls[0] = BaseAccount.Call(recipient, 1 ether, "");
-        PackedUserOperation memory op = _op(address(account), "", abi.encodeCall(BaseAccount.executeBatch, (calls)));
+        Execution[] memory calls = new Execution[](2);
+        calls[0] = Execution(address(counter), 0, abi.encodeCall(counter.increment, ()));
+        calls[1] = Execution(recipient, 1 ether, "");
+        PackedUserOperation memory op = _op(address(account), "", _batch(calls));
 
         proofs[0] = _ecdsa(aliceKey, account.setSignersHash(next));
         _sign(op, bytes.concat(bytes20(0), abi.encode(next, proofs)));
@@ -142,6 +143,7 @@ contract Validation4337Test is Setup {
         _handle(op);
         assertEq(account.updateNonce(), 1);
         assertEq(account.implementation(), address(implementation));
+        assertEq(counter.count(), 1);
         assertEq(recipient.balance, 1 ether);
         _assertSigners(account, next);
     }

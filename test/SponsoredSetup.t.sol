@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {BaseAccount} from "account-abstraction/core/BaseAccount.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {TestPaymasterAcceptAll} from "account-abstraction/test/TestPaymasterAcceptAll.sol";
@@ -58,8 +57,7 @@ contract SponsoredSetupTest is Setup {
     function test_sponsorPaysForDelegationSetupAndFirstAction() public {
         LeanSphincsSigner.Key memory key = _key("new PQ key");
         IPortableAccountCore.Signer[] memory signers = _leanSphincsSigners(key.pkSeed, key.pkRoot);
-        bytes memory callData =
-            abi.encodeCall(BaseAccount.execute, (address(counter), 0, abi.encodeCall(counter.increment, ())));
+        bytes memory callData = _singleCall(address(counter), 0, abi.encodeCall(counter.increment, ()));
         bytes memory authorization = _setupProof(signers);
         (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, authorization, callData);
         op.signature = _pack(key.sign(digest, 0));
@@ -82,8 +80,7 @@ contract SponsoredSetupTest is Setup {
         (address owner, uint256 ownerKey) = makeAddrAndKey("new ECDSA key");
         LeanSphincsSigner.Key memory key = _key("new PQ key");
         IPortableAccountCore.Signer[] memory list = _hybridSigners(owner, key);
-        bytes memory action =
-            abi.encodeCall(BaseAccount.execute, (address(counter), 0, abi.encodeCall(counter.increment, ())));
+        bytes memory action = _singleCall(address(counter), 0, abi.encodeCall(counter.increment, ()));
         (PackedUserOperation memory op, bytes32 digest) = _sponsored(list, _setupProof(list), action);
         op.signature = _hybrid(ownerKey, key, digest);
         assertLe(abi.encode(op).length, 8192);

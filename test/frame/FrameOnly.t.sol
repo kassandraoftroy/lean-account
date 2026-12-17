@@ -2,7 +2,8 @@
 pragma solidity ^0.8.28;
 
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
-import {BaseAccount} from "account-abstraction/core/BaseAccount.sol";
+import {IERC7821} from "@openzeppelin/contracts/interfaces/draft-IERC7821.sol";
+import {IAccount} from "account-abstraction/interfaces/IAccount.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 
 import {IVerifier} from "../../src/interfaces/IVerifier.sol";
@@ -458,9 +459,10 @@ contract FrameOnlyTest is FrameSetup {
     function test_noUserOperationsOrUups() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         _migrate(key);
-        bytes4[5] memory selectors = [
-            BaseAccount.validateUserOp.selector,
-            BaseAccount.execute.selector,
+        bytes4[6] memory selectors = [
+            IAccount.validateUserOp.selector,
+            IERC7821.execute.selector,
+            IERC7821.supportsExecutionMode.selector,
             LeanAccountWith4337.initialize4337.selector,
             LeanAccountWith4337.setSigners4337.selector,
             UUPSUpgradeable.upgradeToAndCall.selector

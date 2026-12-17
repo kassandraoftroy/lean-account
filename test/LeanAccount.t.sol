@@ -8,6 +8,10 @@ import {BaseAccount} from "account-abstraction/core/BaseAccount.sol";
 import {SIG_VALIDATION_FAILED, SIG_VALIDATION_SUCCESS} from "account-abstraction/core/Helpers.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
+import {Account as OZAccount} from "@openzeppelin/contracts/account/Account.sol";
+import {ERC7821} from "@openzeppelin/contracts/account/extensions/draft-ERC7821.sol";
+import {Execution} from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
+import {IERC7821} from "@openzeppelin/contracts/interfaces/draft-IERC7821.sol";
 import {IERC1967} from "@openzeppelin/contracts/interfaces/IERC1967.sol";
 import {IERC7913SignatureVerifier} from "@openzeppelin/contracts/interfaces/IERC7913.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
@@ -143,25 +147,22 @@ contract LeanAccountTest is Setup {
 
     // ------------------------------------------------------------------ the default account, through the EntryPoint
 
-    function test_handleOps_executeAndExecuteBatch() public {
+    function test_handleOps_erc7821SingleAndMultipleCalls() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         LeanAccountWith4337 account = _aliceAccount(key);
 
-        PackedUserOperation memory op = _op(
-            address(account),
-            "",
-            abi.encodeCall(BaseAccount.execute, (address(counter), 0, abi.encodeCall(Counter.increment, ())))
-        );
+        PackedUserOperation memory op =
+            _op(address(account), "", _singleCall(address(counter), 0, abi.encodeCall(Counter.increment, ())));
         op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
         _handle(op);
         _logGas("handleOps, one call from a default account", op);
         assertEq(counter.count(), 1);
 
-        BaseAccount.Call[] memory calls = new BaseAccount.Call[](3);
-        calls[0] = BaseAccount.Call(address(counter), 0, abi.encodeCall(Counter.increment, ()));
-        calls[1] = BaseAccount.Call(address(counter), 1 wei, abi.encodeCall(Counter.increment, ()));
-        calls[2] = BaseAccount.Call(recipient, 2 ether, "");
-        op = _op(address(account), "", abi.encodeCall(BaseAccount.executeBatch, (calls)));
+        Execution[] memory calls = new Execution[](3);
+        calls[0] = Execution(address(counter), 0, abi.encodeCall(Counter.increment, ()));
+        calls[1] = Execution(address(counter), 1 wei, abi.encodeCall(Counter.increment, ()));
+        calls[2] = Execution(recipient, 2 ether, "");
+        op = _op(address(account), "", _batch(calls));
         assertEq(op.nonce, 1);
         op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
         _handle(op);
@@ -169,6 +170,48 @@ contract LeanAccountTest is Setup {
         assertEq(address(counter).balance, 1 wei);
         assertEq(recipient.balance, 2 ether);
         assertEq(entryPoint.getNonce(address(account), 0), 2);
+    }
+
+    function test_erc7821OnlySupportsAtomicBatchesWithoutOpData() public {
+        bytes32 withOpData = hex"01000000000078210001";
+        assertTrue(implementation.supportsExecutionMode(BATCH_MODE));
+        assertFalse(implementation.supportsExecutionMode(withOpData));
+        assertFalse(implementation.supportsExecutionMode(hex"01000000000078210002"));
+        assertFalse(implementation.supportsExecutionMode(bytes32(0)));
+        assertTrue(implementation.supportsExecution4337(address(entryPoint), IERC7821.execute.selector));
+        assertFalse(implementation.supportsExecution4337(alice, IERC7821.execute.selector));
+
+        vm.prank(address(entryPoint));
+        vm.expectRevert(ERC7821.UnsupportedExecutionMode.selector);
+        implementation.execute(withOpData, abi.encode(new Execution[](0), hex"1234"));
+    }
+
+    function test_legacyExecutionSelectorsRemoved() public {
+        bytes[2] memory legacy = [
+            abi.encodeCall(BaseAccount.execute, (recipient, 0, "")),
+            abi.encodeCall(BaseAccount.executeBatch, (new BaseAccount.Call[](0)))
+        ];
+        for (uint256 i; i < legacy.length; ++i) {
+            assertFalse(implementation.supportsExecution4337(address(entryPoint), bytes4(legacy[i])));
+            vm.prank(address(entryPoint));
+            (bool ok,) = address(implementation).call(legacy[i]);
+            assertFalse(ok);
+        }
+    }
+
+    function test_erc7821BubblesFailureAndRollsBackEarlierCalls() public {
+        LeanAccountWith4337 account = _aliceAccount(_key("alice"));
+        Execution[] memory calls = new Execution[](2);
+        calls[0] = Execution(recipient, 1 ether, "");
+        calls[1] = Execution(
+            address(0),
+            0,
+            abi.encodeCall(account.setSigners4337, (new IPortableAccountCore.Signer[](0), new bytes[](0)))
+        );
+        vm.prank(address(entryPoint));
+        vm.expectRevert(IPortableAccountCore.NoSigners.selector);
+        account.execute(BATCH_MODE, abi.encode(calls));
+        assertEq(recipient.balance, 0);
     }
 
     /// A default account needs both signatures, each of its own key, in the order of the signers.
@@ -266,7 +309,7 @@ contract LeanAccountTest is Setup {
         LeanAccountWith4337 account = _aliceAccount(key);
         PackedUserOperation memory op = _pay(account, 1 ether);
         op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
-        op.callData = abi.encodeCall(BaseAccount.execute, (recipient, 2 ether, ""));
+        op.callData = _singleCall(recipient, 2 ether, "");
         _expectFailedOp("AA24 signature error");
         _handle(op);
     }
@@ -605,30 +648,27 @@ contract LeanAccountTest is Setup {
         PackedUserOperation memory op;
         op.sender = address(account);
         op.signature = _hybrid(aliceKey, key, userOpHash);
-        BaseAccount.Call[] memory calls = new BaseAccount.Call[](1);
-        calls[0] = BaseAccount.Call(recipient, 1 ether, "");
+        Execution[] memory calls = new Execution[](1);
+        calls[0] = Execution(recipient, 1 ether, "");
 
         address[4] memory callers = [address(this), address(account), address(factory), alice];
         for (uint256 i = 0; i < callers.length; i++) {
             bytes memory denied = abi.encodeWithSelector(
-                BaseAccount.NotFromEntryPoint.selector, callers[i], address(account), address(entryPoint)
+                LeanAccountWith4337.NotFromEntryPoint.selector, callers[i], address(account), address(entryPoint)
             );
             vm.expectRevert(denied);
             vm.prank(callers[i]);
             account.validateUserOp(op, userOpHash, 0);
-            vm.expectRevert(denied);
+            vm.expectRevert(abi.encodeWithSelector(OZAccount.AccountUnauthorized.selector, callers[i]));
             vm.prank(callers[i]);
-            account.execute(recipient, 1 ether, "");
-            vm.expectRevert(denied);
-            vm.prank(callers[i]);
-            account.executeBatch(calls);
+            account.execute(BATCH_MODE, abi.encode(calls));
         }
         assertEq(recipient.balance, 0);
 
         vm.prank(address(entryPoint));
         assertEq(account.validateUserOp(op, userOpHash, 0), SIG_VALIDATION_SUCCESS);
         vm.prank(address(entryPoint));
-        account.execute(recipient, 1 ether, "");
+        account.execute(BATCH_MODE, abi.encode(calls));
         assertEq(recipient.balance, 1 ether);
     }
 
@@ -792,10 +832,7 @@ contract LeanAccountTest is Setup {
         PackedUserOperation memory op = _op(
             address(account),
             "",
-            abi.encodeCall(
-                BaseAccount.execute,
-                (address(entryPoint), 0, abi.encodeCall(entryPoint.withdrawTo, (recipient, 1 ether)))
-            )
+            _singleCall(address(entryPoint), 0, abi.encodeCall(entryPoint.withdrawTo, (recipient, 1 ether)))
         );
         op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
         _handle(op);
