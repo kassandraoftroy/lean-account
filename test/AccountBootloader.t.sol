@@ -94,7 +94,7 @@ contract AccountBootloaderTest is Setup {
         _assertSigners(account, _hybridSigners(alice, key));
         assertEq(account.updateNonce(), 1);
         assertEq(entryPoint.getNonce(op.sender, 0), 1);
-        assertEq(account.getNonce(), 0);
+        assertEq(entryPoint.getNonce(address(account), 0), 0);
         assertEq(predicted.balance, 0);
         assertGt(beneficiary.balance, 0);
         assertEq(op.sender.balance + entryPoint.balanceOf(op.sender) + beneficiary.balance, funds);
@@ -103,7 +103,7 @@ contract AccountBootloaderTest is Setup {
         op = _pay(account, 1 ether);
         op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
         _handle(op);
-        assertEq(account.getNonce(), 1);
+        assertEq(entryPoint.getNonce(address(account), 0), 1);
         assertEq(recipient.balance, 1 ether);
     }
 

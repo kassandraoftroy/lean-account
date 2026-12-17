@@ -160,7 +160,7 @@ contract Validation4337Test is Setup {
         _sign(op, bytes.concat(bytes20(address(counter)), rotation));
         _expectRejection(0, abi.encodeWithSelector(Core.InvalidImplementation.selector, address(counter)));
         _handle(op);
-        assertEq(account.getNonce(), 0);
+        assertEq(entryPoint.getNonce(address(account), 0), 0);
         assertEq(account.updateNonce(), 0);
         assertEq(account.implementation(), address(implementation));
         _assertSigners(account, _list(alice));
@@ -210,7 +210,7 @@ contract Validation4337Test is Setup {
             _handle(op);
         }
         assertEq(account.updateNonce(), 0);
-        assertEq(account.getNonce(), 0);
+        assertEq(entryPoint.getNonce(address(account), 0), 0);
         _sign(op, update);
         _handle(op);
         assertEq(account.updateNonce(), 1);
@@ -263,6 +263,6 @@ contract Validation4337Test is Setup {
         assertEq(recipient.balance, 0);
         assertEq(account.implementation(), address(implementation));
         assertEq(account.updateNonce(), 0);
-        assertEq(account.getNonce(), 0);
+        assertEq(entryPoint.getNonce(address(account), 0), 0);
     }
 }

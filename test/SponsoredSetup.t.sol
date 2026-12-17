@@ -115,7 +115,7 @@ contract SponsoredSetupTest is Setup {
         SponsoredDelegationHarness account = SponsoredDelegationHarness(payable(alice));
         assertEq(account.pendingDelegate(), address(implementation));
         _assertSigners(account, signers);
-        assertEq(account.getNonce(), 1);
+        assertEq(entryPoint.getNonce(address(account), 0), 1);
         assertEq(alice.balance, 0);
         assertLt(paymaster.getDeposit(), 1 ether);
     }

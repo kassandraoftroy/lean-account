@@ -92,10 +92,6 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
         return ENTRY_POINT;
     }
 
-    function getNonce() public view virtual returns (uint256) {
-        return ENTRY_POINT.getNonce(address(this), 0);
-    }
-
     function _requireFromEntryPoint() internal view {
         require(msg.sender == address(ENTRY_POINT), NotFromEntryPoint(msg.sender, address(this), address(ENTRY_POINT)));
     }
