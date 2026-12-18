@@ -5,12 +5,11 @@ import {FrameCode} from "../../src/libraries/FrameCode.sol";
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {Setup} from "../utils/Setup.sol";
 
-/// yul/LeanSphincsProof.yul, leanSphincs as the verifier of a PROOF frame of EIP-8141: it accepts what
-/// LeanSphincs.sol, upstream's verifier, accepts, by not reverting, and its code keeps to the pure context.
+/// The Frames proof adapter must agree with the upstream Geas verifier and obey the pure-context rules.
 contract LeanSphincsProofTest is Setup {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
 
-    uint256 constant CLAIM = 2 + 36 + 32;
+    uint256 constant CLAIM = 2 + 40 + 40;
     uint256 constant INPUT = CLAIM + LEAN_SPHINCS_SIGNATURE;
 
     /// The claim contains the full public key. Only the signature follows the claim.
@@ -19,7 +18,7 @@ contract LeanSphincsProofTest is Setup {
         pure
         returns (bytes memory)
     {
-        return abi.encodePacked(hex"2420", publicKey, message, signature);
+        return abi.encodePacked(hex"2828", publicKey, message, bytes8(0), signature);
     }
 
     /// The call of a PROOF frame: the claim holds if the call succeeds.
@@ -57,19 +56,27 @@ contract LeanSphincsProofTest is Setup {
         assertFalse(_holds(""), "nothing");
         assertFalse(_holds(new bytes(INPUT)), "zeros");
 
-        assertFalse(_holds(abi.encodePacked(hex"2321", publicKey, message, signature)), "wrong key and message lengths");
+        assertFalse(
+            _holds(abi.encodePacked(hex"2729", publicKey, message, bytes8(0), signature)),
+            "wrong key and message lengths"
+        );
         assertFalse(
             _holds(abi.encodePacked(keccak256(publicKey), message, publicKey, signature)), "old key hash format"
         );
-        assertFalse(_holds(_input(new bytes(36), message, signature)), "zero key");
+        assertFalse(_holds(_input(new bytes(40), message, signature)), "zero key");
         bytes memory other = _publicKey(_key("mallory"));
         assertFalse(_holds(_input(other, message, signature)), "another key");
         bytes memory swapped = abi.encodePacked(key.pkRoot, key.pkSeed);
         assertFalse(_holds(_input(swapped, message, signature)), "root || seed");
 
-        // the message is msg || 0x00000000
+        // An explicit message includes its final eight bytes. No implicit padding in a PROOF frame.
+        bytes8 tail = 0x0123456789abcdef;
+        bytes memory full = key.sign(message, tail);
+        assertTrue(_holds(abi.encodePacked(hex"2828", publicKey, message, tail, full)));
+        assertFalse(_holds(abi.encodePacked(hex"2820", publicKey, message, full)), "short message");
+        assertFalse(_holds(_input(publicKey, message, full)), "wrong tail");
         assertFalse(_holds(_input(publicKey, keccak256("another transaction"), signature)), "another message");
-        assertFalse(_holds(_input(publicKey, message, key.sign(message, 0x00000001))), "another end of message");
+        assertFalse(_holds(_input(publicKey, message, key.sign(message, 0x0000000000000001))), "another end of message");
         assertFalse(_holds(_input(publicKey, message, _key("mallory").sign(message, 0))), "a signature of another key");
     }
 
@@ -94,21 +101,22 @@ contract LeanSphincsProofTest is Setup {
     /// The two verifiers agree: on a signature with one bit changed anywhere, and on bytes that are no signature.
     function testFuzz_agreesWithLeanSphincs(uint256 at, uint8 bit, bytes32 message, uint256 salt) public view {
         string memory json = vm.readFile(KAT);
-        bytes18 pkSeed = bytes18(vm.parseJsonBytes(json, ".vectors[0].pkSeed"));
-        bytes18 pkRoot = bytes18(vm.parseJsonBytes(json, ".vectors[0].pkRoot"));
+        bytes20 pkSeed = bytes20(vm.parseJsonBytes(json, ".vectors[0].pkSeed"));
+        bytes20 pkRoot = bytes20(vm.parseJsonBytes(json, ".vectors[0].pkRoot"));
         bytes32 signed = vm.parseJsonBytes32(json, ".vectors[0].userOpHash");
         bytes memory signature = vm.parseJsonBytes(json, ".vectors[0].signature");
         bytes memory publicKey = abi.encodePacked(pkSeed, pkRoot);
 
         // the signature, with one bit changed or (one time in four) unchanged
         if (salt % 4 != 0) signature = _flipped(signature, bound(at, 0, signature.length - 1), bit % 8);
-        bool expected = leanSphincs.verify(pkSeed, pkRoot, signed, 0, signature);
+        bool expected = leanSphincs.verify(publicKey, abi.encodePacked(signed, bytes8(0)), signature);
         assertEq(expected, salt % 4 == 0);
         assertEq(_holds(_input(publicKey, signed, signature)), expected);
 
         // the signature under another message
         assertEq(
-            _holds(_input(publicKey, message, signature)), leanSphincs.verify(pkSeed, pkRoot, message, 0, signature)
+            _holds(_input(publicKey, message, signature)),
+            leanSphincs.verify(publicKey, abi.encodePacked(message, bytes8(0)), signature)
         );
 
         // bytes of the length of a signature
@@ -116,10 +124,14 @@ contract LeanSphincsProofTest is Setup {
         for (uint256 i = 0; junk.length < signature.length; i++) {
             junk = bytes.concat(junk, keccak256(abi.encode(salt, i)));
         }
+        uint256 length = signature.length;
         assembly ("memory-safe") {
-            mstore(junk, 5646)
+            mstore(junk, length)
         }
-        assertEq(_holds(_input(publicKey, message, junk)), leanSphincs.verify(pkSeed, pkRoot, message, 0, junk));
+        assertEq(
+            _holds(_input(publicKey, message, junk)),
+            leanSphincs.verify(publicKey, abi.encodePacked(message, bytes8(0)), junk)
+        );
     }
 
     /// The pure context of EIP-8141: a verifier that executes any of these instructions halts, and its claim
@@ -127,7 +139,7 @@ contract LeanSphincsProofTest is Setup {
     /// data of a PUSH.
     function test_theCodeKeepsToThePureContext() public view {
         bytes memory code = leanSphincsProof.code;
-        assertEq(code.length, 5553, "the size of the runtime code");
+        assertEq(code.length, 10_283, "the size of the runtime code");
         uint256[256] memory count;
         for (uint256 i = 0; i < code.length; i++) {
             uint8 op = uint8(code[i]);
@@ -168,9 +180,9 @@ contract LeanSphincsProofTest is Setup {
         // the creation code returns the runtime code that follows it
         bytes memory creation = FrameCode.LEAN_SPHINCS_PROOF;
         bytes memory runtime = leanSphincsProof.code;
-        assertEq(creation.length, runtime.length + 12);
+        assertEq(creation.length, runtime.length + 18);
         for (uint256 i = 0; i < runtime.length; i += 97) {
-            assertEq(creation[12 + i], runtime[i]);
+            assertEq(creation[18 + i], runtime[i]);
         }
     }
 }

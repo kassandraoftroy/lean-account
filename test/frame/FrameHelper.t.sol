@@ -174,7 +174,8 @@ contract FrameHelperTest is Test {
         for (uint256 i = 0; i < key.length; ++i) {
             key[i] = bytes1(uint8(i + 1));
         }
-        bytes memory claim = abi.encodePacked(uint8(key.length), uint8(32), key, message);
+        bytes memory payload = size % 2 == 0 ? abi.encodePacked(message) : abi.encodePacked(message, bytes8(message));
+        bytes memory claim = abi.encodePacked(uint8(key.length), uint8(payload.length), key, payload);
         Run memory run = _run(abi.encodePacked(hex"03", verifier, claim), answer);
         assertTrue(run.success);
         assertEq(run.instruction, HASCLAIM);

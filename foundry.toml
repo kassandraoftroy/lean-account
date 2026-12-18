@@ -8,15 +8,14 @@ solc = "0.8.33"
 evm_version = "cancun"
 via_ir = true
 optimizer = true
-# The settings of the verifier upstream (lib/lean-sphincs/evm/foundry.toml), for every contract: each is
-# deployed once for a proxy or delegated account, and runs at every operation.
+# Pinned for reproducible CREATE2 deployments. The upstream Geas verifier ships its own bytecode.
 optimizer_runs = 1000000
 # The test signer hashes about 100,000 times per signature.
 gas_limit = "18446744073709551615"
 memory_limit = 1073741824
 fs_permissions = [
     { access = "read", path = "./test/fixtures" },
-    { access = "read", path = "./lib/lean-sphincs/evm" },  # the verifier's SHA-256, and the one upstream records
+    { access = "read", path = "./lib/lean-sphincs/evm/bytecode" },
 ]
 
 # Nested test dependencies must not change the metadata used for the pinned CREATE2 addresses.

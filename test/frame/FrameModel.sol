@@ -8,8 +8,8 @@ import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
 
 /// @notice Model the EIP-8141 and EIP-7851 instructions used by the accounts. The model
 ///         runs PROOF verifiers, answers frame queries, records approvals and tracks pending delegations.
-/// @dev    Tests supply the signature hash and previous frame status. This models 32-byte messages and
-///         omits transaction encoding, gas accounting, fee settlement and the proof execution environment.
+/// @dev    Tests supply the first 32 bytes of the signing hash and previous frame status. The model omits
+///         transaction encoding, gas accounting, fee settlement and the proof execution environment.
 contract FrameModel {
     uint256 constant APPROVE_PAYMENT = 1;
     uint256 constant APPROVE_EXECUTION = 2;
@@ -45,20 +45,44 @@ contract FrameModel {
         (allowedScope, senderApproved, payer) = (0, false, address(0));
     }
 
-    function _claim(bytes memory key, bytes32 message) private pure returns (bytes memory) {
-        return abi.encodePacked(uint8(key.length), uint8(32), key, message);
+    /// Give the synthetic transaction hash a nonzero tail to distinguish it from a zero-padded app digest.
+    function sigHashSuffix() public view returns (bytes8) {
+        return bytes8(keccak256(abi.encode(sigHash))) | bytes8(uint64(1));
     }
 
-    /// A PROOF frame. A zero `message` stands for the signature hash.
+    function _claim(bytes memory key, bytes memory message) private pure returns (bytes memory) {
+        return abi.encodePacked(uint8(key.length), uint8(message.length), key, message);
+    }
+
+    /// A 32-byte zero message stands for the first 32 bytes of the transaction signing hash.
     function proofFrame(address verifier, bytes calldata key, bytes32 message, bytes calldata proof) external {
+        _prove(verifier, key, abi.encodePacked(message), proof);
+    }
+
+    /// Only a fully zero 40-byte message stands for the entire transaction signing hash.
+    function proofFrame40(address verifier, bytes calldata key, bytes32 message, bytes8 suffix, bytes calldata proof)
+        external
+    {
+        _prove(verifier, key, abi.encodePacked(message, suffix), proof);
+    }
+
+    function _prove(address verifier, bytes calldata key, bytes memory message, bytes calldata proof) private {
         require(key.length >= 32 && key.length <= 64, Invalid("invalid claim key length"));
         require(keccak256(key) != keccak256(new bytes(key.length)), Invalid("the key of a claim is not zero"));
-        if (message == 0) message = sigHash;
         require(verifier.code.length != 0, Invalid("an account without code is not a verifier"));
+        // The modeled proof entry points accept exactly 32 or 40 message bytes.
+        bytes memory zero = new bytes(message.length);
+        bytes memory signingHash =
+            message.length == 32 ? abi.encodePacked(sigHash) : abi.encodePacked(sigHash, sigHashSuffix());
+        if (keccak256(message) == keccak256(zero)) message = signingHash;
         bytes memory claim = _claim(key, message);
         (bool holds,) = verifier.staticcall(bytes.concat(claim, proof));
         require(holds, Invalid("a claim does not hold"));
         claims[keccak256(abi.encode(transaction, verifier, claim))] = true;
+        // Index both equivalent queries during PROOF so the modeled HASCLAIM needs only a lookup.
+        if (keccak256(message) == keccak256(signingHash)) {
+            claims[keccak256(abi.encode(transaction, verifier, _claim(key, zero)))] = true;
+        }
         verifyIndex++;
     }
 
@@ -74,11 +98,11 @@ contract FrameModel {
         uint8 op = uint8(input[0]);
         uint256 param = uint256(bytes32(input[1:33]));
         if (op == 1) {
-            if (param == 0x08) return sigHash;
-            if (param == 0x0a) return bytes32(currentIndex);
+            require(param == 0x0a, Invalid("unsupported TXPARAM"));
+            return bytes32(currentIndex);
         }
         if (op == 3) {
-            // HASCLAIM compares the entire verifier word and the exact claim bytes, including both lengths.
+            // Only exact, well-formed claims can be present, including both length bytes.
             return claims[keccak256(abi.encode(transaction, param, input[33:]))] ? bytes32(uint256(1)) : bytes32(0);
         }
         uint256 index = uint256(bytes32(input[33:65]));
@@ -96,9 +120,9 @@ contract FrameModel {
         allowedScope = flags & 3;
     }
 
-    /// HASCLAIM. A zero message in a query is literal.
+    /// Query a 32-byte message, including the transaction alias.
     function hasClaim(address verifier, bytes memory key, bytes32 message) public view returns (bool) {
-        return claims[keccak256(abi.encode(transaction, verifier, _claim(key, message)))];
+        return claims[keccak256(abi.encode(transaction, verifier, _claim(key, abi.encodePacked(message))))];
     }
 
     /// SETSELFDELEGATE of EIP-7851, by the account (the caller): records the delegation the account will have when

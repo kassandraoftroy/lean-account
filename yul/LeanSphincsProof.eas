@@ -1,0 +1,45 @@
+;;; EIP-8141 PROOF verifier. script/yul.py extracts verify.eas from the pinned
+;;; leanSPHINCS Geas source, omitting the ABI decoder and boolean return paths.
+;;; Input: 0x2828 || P (20) || root (20) || message (40) || signature (6772).
+
+#pragma target "shanghai"
+
+#define CD_PK = 2
+#define CD_ROOT = CD_PK + N
+#define CD_MSG = CD_PK + PK_BYTES
+#define CD_SIG = CD_MSG + MSG_BYTES
+
+    calldatasize
+    push CD_SIG + SIG_BYTES
+    xor
+    jumpi @Reject
+
+    push 0
+    calldataload
+    push 240
+    shr
+    push 0x2828
+    xor
+    jumpi @Reject
+
+    ;; The account adapter also rejects an unset root.
+    push CD_ROOT
+    calldataload
+    push SH_HASH20
+    shr
+    iszero
+    jumpi @Reject
+
+    ;; The high 20 bytes of the computed and supplied roots must match.
+    ;; Frames checks success alone. No return data on either path.
+#define %CheckRoot {
+    jumpi @Reject
+    stop
+}
+
+#include "verify.eas"
+
+Reject:
+    push 0
+    push 0
+    revert

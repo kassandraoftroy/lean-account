@@ -9,7 +9,7 @@
 After setup, each user operation goes to BUNDLER_URL if set. Otherwise, or if the bundler refuses it,
 a throwaway key sends a transaction to EntryPoint.handleOps. This works even when the funder's key has
 an EIP-7702 delegation. The leanSphincs signatures use the upstream reference signer in
-lib/lean-sphincs/evm/sphincs.py (about a minute for key generation and some seconds per signature).
+lib/lean-sphincs/evm/sphincs.py (key generation can take several minutes).
 
     RPC_URL                    the chain
     PRIVATE_KEY                a test key that pays for setup and funds the account and fallback handleOps sender
@@ -21,7 +21,8 @@ lib/lean-sphincs/evm/sphincs.py (about a minute for key generation and some seco
     RECIPIENT                  optional payment recipient (defaults to the address of PRIVATE_KEY)
 
 The keys of the account are made on the first run and kept in script/.e2e.json (not committed): throwaway keys of a
-test account. Needs Foundry's `cast`.
+test account. Reusing an older seed with the 40-byte profile derives a different key and account address.
+Needs Foundry's `cast`.
 """
 
 import json
@@ -43,8 +44,8 @@ IMPLEMENTATION = os.environ.get("IMPLEMENTATION") or sys.exit("IMPLEMENTATION is
 DEPLOYMENT_NONCE = os.environ.get("DEPLOYMENT_NONCE", "0")
 BUNDLER = os.environ.get("BUNDLER_URL")
 # Deploy.s.sol checks these addresses and their code against DefaultVerifiers.sol.
-ECDSA = "0x0DdB9b0137405910e5f69682EC0b275e73acbafc"
-LEAN_SPHINCS = "0x7866f1D939bCb0FD32e61762aE7f99090E32B5E0"
+ECDSA = "0xA4D8b5E9518Aa5969b713bc2d2F61aFA72857C7c"
+LEAN_SPHINCS = "0x8B65d154C18d2C7c6657D96aD402AEB2f4F79091"
 OP = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)"
 BATCH_MODE = "0x01" + "00" * 31  # ERC-7821 atomic batch without opData
 USER_OPERATION_EVENT = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f"
@@ -90,7 +91,7 @@ class Account:
         self.relay_key = state["relayKey"]
         self.relay = cast("wallet", "address", "--private-key", self.relay_key)
         self.owner = cast("wallet", "address", "--private-key", self.owner_key)
-        print("the leanSphincs key (standard profile): about a minute...", flush=True)
+        print("generating the leanSphincs key (standard profile)...", flush=True)
         self.pk, self.sk = sphincs.keygen(bytes.fromhex(state["seed"][2:]), sphincs.STANDARD)
         self.initial = "[(%s,%s),(%s,0x%s)]" % (ECDSA, self.owner, LEAN_SPHINCS, self.pk.hex())
         self.address = call(FACTORY, "getAddress((address,bytes)[],uint256)(address)", self.initial, DEPLOYMENT_NONCE)
@@ -149,17 +150,21 @@ class Account:
         fields["signature"] = self.signatures(digest, both, prefix)
         return user_op_hash, packed(fields["signature"]), fields
 
+    def lean_signature(self, digest):
+        # Both account authorizations and proofs of possession sign a 32-byte digest padded to 40 bytes.
+        message = bytes.fromhex(digest[2:]) + bytes(8)
+        signature = sphincs.sign(self.sk, message)
+        if signature is None or not sphincs.verify(self.pk, message, signature):
+            sys.exit("leanSPHINCS reference signing failed")
+        return signature
+
     def signatures(self, digest, both, prefix=b""):
         signatures = []
         if both:
             # r || s || v, of the hash itself
             signatures.append(bytes.fromhex(cast("wallet", "sign", "--no-hash", digest,
                                                  "--private-key", self.owner_key)[2:]))
-        # leanSphincs signs the 36 bytes hash || 0x00000000
-        message = bytes.fromhex(digest[2:]) + bytes(4)
-        signature = sphincs.sign(self.sk, message)
-        assert sphincs.verify(self.pk, message, signature)
-        signatures.append(signature)
+        signatures.append(self.lean_signature(digest))
         # each signature after its length on 2 bytes
         return "0x" + (prefix + b"".join(len(s).to_bytes(2, "big") + s for s in signatures)).hex()
 
@@ -220,6 +225,8 @@ def send(account, what, call_data, verification_gas, call_gas, both, update=b"")
 
 
 def main():
+    if sphincs.CONTEXT != b"leanSPHINCS:160-v1":
+        sys.exit("unexpected leanSPHINCS profile, run git submodule update --init lib/lean-sphincs")
     if call(IMPLEMENTATION, "supportsExecutionMode(bytes32)(bool)", BATCH_MODE) != "true":
         sys.exit("the wallet does not support ERC-7821 batches without opData")
     account = Account()
@@ -246,7 +253,7 @@ def main():
         send(account, "2. a payment of 0.0001 ether, with both signatures", pay, 400_000, 150_000, True)
         signers = "[(%s,0x%s)]" % (LEAN_SPHINCS, account.pk.hex())
         digest = call(account.address, "setSignersHash((address,bytes)[])(bytes32)", signers)
-        proof = sphincs.sign(account.sk, bytes.fromhex(digest[2:]) + bytes(4))
+        proof = account.lean_signature(digest)
         # Put the proposed signer's proof in a separate transaction to keep the UserOperation below 8 KiB.
         cast("send", account.address, "proveSigners4337((address,bytes)[],bytes[])", signers,
              "[0x%s]" % proof.hex(), "--private-key", FUNDER_KEY, "--rpc-url", RPC)

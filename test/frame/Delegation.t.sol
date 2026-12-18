@@ -135,7 +135,7 @@ contract DelegationTest is FrameSetup {
         uint256 longKey = uint256(keccak256(abi.encode(first + 3)));
         for (uint256 i = 0; i < writes.length; i++) {
             uint256 slot = uint256(writes[i]);
-            // the length of the list; the two slots of each signer; the two words of the 36-byte key
+            // the length of the list; the two slots of each signer; the two words of the 40-byte key
             assertTrue(
                 writes[i] == LAYOUT_SLOT || (slot >= first && slot < first + 4) || slot == longKey
                     || slot == longKey + 1,

@@ -25,9 +25,9 @@ contract EcdsaVerifier is IVerifier, IFrameVerifier {
         return this.verify.selector;
     }
 
-    function frameClaim(bytes calldata key) external pure returns (address, bytes memory) {
-        if (!isKey(key)) return (address(0), "");
+    function frameClaim(bytes calldata key) external pure returns (address, uint8, bytes memory) {
+        if (!isKey(key)) return (address(0), 0, "");
         // forge-lint: disable-next-line(unsafe-typecast): isKey checks that the key is 20 bytes
-        return (SECP256K1_FRAME_VERIFIER, abi.encode(address(bytes20(key))));
+        return (SECP256K1_FRAME_VERIFIER, 32, abi.encode(address(bytes20(key))));
     }
 }

@@ -14,8 +14,8 @@ import {FrameSetup} from "./frame/FrameSetup.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 
 contract ClaimOnlyVerifier is IFrameVerifier {
-    function frameClaim(bytes calldata key) external pure returns (address, bytes memory) {
-        return (address(0x81a1), abi.encode(address(bytes20(key))));
+    function frameClaim(bytes calldata key) external pure returns (address, uint8, bytes memory) {
+        return (address(0x81a1), 32, abi.encode(address(bytes20(key))));
     }
 }
 
@@ -112,7 +112,7 @@ contract ERC1271Test is FrameSetup {
         _begin(bundler);
         model.proofFrame(SECP256K1_VERIFIER, abi.encode(alice), digest, abi.encodePacked(v - 27, r, s));
         assertEq(account.isValidSignature(HASH, hex"01"), INVALID);
-        model.proofFrame(leanSphincsProof, _publicKey(key), digest, pq);
+        model.proofFrame40(leanSphincsProof, _publicKey(key), digest, 0, pq);
         assertEq(account.isValidSignature(HASH, hex"01"), VALID);
         vm.prank(recipient);
         assertEq(account.isValidSignature(HASH, hex"01"), VALID);
@@ -134,10 +134,15 @@ contract ERC1271Test is FrameSetup {
         _proveEcdsa(aliceKey, 0, _begin(address(account)));
         _verify(address(account), APPROVE_EXECUTION_AND_PAYMENT);
         assertEq(account.isValidSignature(HASH, hex"01"), INVALID);
+        // Even a zero application hash must be wrapped before querying HASCLAIM.
+        assertEq(account.isValidSignature(bytes32(0), hex"01"), INVALID);
 
         bytes32 digest = account.messageHash(HASH);
+        bytes32 wrappedZero = account.messageHash(bytes32(0));
         _begin(address(account));
         _proveEcdsa(aliceKey, digest, digest);
+        _proveEcdsa(aliceKey, wrappedZero, wrappedZero);
+        assertEq(account.isValidSignature(bytes32(0), hex"01"), VALID);
         assertEq(account.isValidSignature(HASH, hex"01"), VALID);
         _verifyReverts(
             address(account), APPROVE_EXECUTION_AND_PAYMENT, _missing(0, SECP256K1_VERIFIER, aliceFrameKeyHash)

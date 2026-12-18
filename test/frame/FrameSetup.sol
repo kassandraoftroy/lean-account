@@ -62,9 +62,10 @@ abstract contract FrameSetup is Setup {
         model.proofFrame(SECP256K1_VERIFIER, abi.encode(vm.addr(privateKey)), message, abi.encodePacked(v - 27, r, s));
     }
 
-    /// The leanSPHINCS claim carries the full 36-byte public key. The proof is the signature alone.
+    /// Sign the full 40-byte transaction hash for the zero alias. Explicit application digests use a zero tail.
     function _proveLeanSphincs(LeanSphincsSigner.Key memory key, bytes32 message, bytes32 hash) internal {
-        model.proofFrame(leanSphincsProof, _publicKey(key), message, key.sign(hash, 0));
+        bytes8 suffix = message == 0 ? model.sigHashSuffix() : bytes8(0);
+        model.proofFrame40(leanSphincsProof, _publicKey(key), message, 0, key.sign(hash, suffix));
     }
 
     /// The VERIFY frame of `account`, with these flags.

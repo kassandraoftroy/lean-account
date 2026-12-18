@@ -171,13 +171,8 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
         }
     }
 
-    function _checkKey(IVerifier verifier, bytes memory key)
-        internal
-        view
-        override
-        returns (address frameVerifier, bytes memory frameKey)
-    {
-        (frameVerifier, frameKey) = super._checkKey(verifier, key);
+    function _checkKey(IVerifier verifier, bytes memory key) internal view override returns (Claim memory claim) {
+        claim = super._checkKey(verifier, key);
         require(verifier.isKey(key), InvalidKey(verifier, key));
     }
 

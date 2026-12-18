@@ -2,7 +2,6 @@
 pragma solidity ^0.8.28;
 
 import {console} from "forge-std/console.sol";
-import {LeanSphincs} from "lean-sphincs/LeanSphincs.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {DefaultVerifiers} from "../src/libraries/DefaultVerifiers.sol";
 import {EcdsaVerifier} from "../src/verifiers/EcdsaVerifier.sol";
@@ -19,9 +18,10 @@ address constant ENTRY_POINT_V09 = 0x433709009B8330FDa32311DF1C2AFA402eD8D009;
 contract Deploy is FrameDeployment {
     /// Also callable on its own with --sig "deployVerifiers()".
     function deployVerifiers() public {
+        bytes memory initCode = vm.parseBytes(vm.readFile("lib/lean-sphincs/evm/bytecode/leansphincs_initcode.hex"));
         vm.startBroadcast();
         address ecdsa = _create2(type(EcdsaVerifier).creationCode);
-        address sphincs = _create2(type(LeanSphincs).creationCode);
+        address sphincs = _create2(initCode);
         address adapter =
             _create2(abi.encodePacked(type(LeanSphincsVerifier).creationCode, abi.encode(sphincs, address(0x81a3))));
         vm.stopBroadcast();

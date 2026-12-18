@@ -61,6 +61,8 @@ contract SponsoredSetupTest is Setup {
         bytes memory authorization = _setupProof(signers);
         (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, authorization, callData);
         op.signature = _pack(key.sign(digest, 0));
+        emit log_named_uint("Sponsored PQ setup and first action bytes", abi.encode(op).length);
+        assertLe(abi.encode(op).length, 8192);
         assertEq(alice.balance, 0);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _handle(op);
@@ -76,19 +78,20 @@ contract SponsoredSetupTest is Setup {
         LeanAccountWith4337(payable(alice)).initializeSponsored4337(signers, authorization);
     }
 
-    function test_sponsoredSetupCanUseAnIndependentHybridSignerList() public {
+    function test_sponsoredHybridSetupFitsWithoutFirstAction() public {
         (address owner, uint256 ownerKey) = makeAddrAndKey("new ECDSA key");
         LeanSphincsSigner.Key memory key = _key("new PQ key");
         IPortableAccountCore.Signer[] memory list = _hybridSigners(owner, key);
-        bytes memory action = _singleCall(address(counter), 0, abi.encodeCall(counter.increment, ()));
-        (PackedUserOperation memory op, bytes32 digest) = _sponsored(list, _setupProof(list), action);
+        (PackedUserOperation memory op, bytes32 digest) = _sponsored(list, _setupProof(list), "");
         op.signature = _hybrid(ownerKey, key, digest);
+        emit log_named_uint("Sponsored hybrid setup bytes", abi.encode(op).length);
         assertLe(abi.encode(op).length, 8192);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _handle(op);
 
-        assertEq(counter.count(), 1);
+        assertEq(entryPoint.getNonce(alice, 0), 1);
         assertEq(alice.balance, 0);
+        assertLt(paymaster.getDeposit(), 1 ether);
         _assertSigners(LeanAccountWith4337(payable(alice)), list);
     }
 

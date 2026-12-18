@@ -35,8 +35,8 @@ contract RevertingVerifier is IVerifier, IFrameVerifier {
         revert("the second verifier was called");
     }
 
-    function frameClaim(bytes calldata) external pure returns (address, bytes memory) {
-        return (address(0x81a3), abi.encode(uint256(1)));
+    function frameClaim(bytes calldata) external pure returns (address, uint8, bytes memory) {
+        return (address(0x81a3), 40, abi.encode(uint256(1)));
     }
 }
 
@@ -54,7 +54,7 @@ contract LeanAccountTest is Setup {
     }
 
     function test_checkSignersRejectsInvalidMigrationPolicy() public {
-        bytes memory good = abi.encodePacked(bytes18(keccak256("seed")), bytes18(keccak256("root")));
+        bytes memory good = abi.encodePacked(bytes20(keccak256("seed")), bytes20(keccak256("root")));
         IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](0);
         _refused(signers, abi.encodeWithSelector(IPortableAccountCore.NoSigners.selector));
 
@@ -66,11 +66,11 @@ contract LeanAccountTest is Setup {
         signers[1] = _signer(nothing, good);
         _refused(signers, abi.encodeWithSelector(IPortableAccountCore.NotAVerifier.selector, nothing));
 
-        // a leanSphincs key of 35 bytes, of 37, with a zero root, empty
+        // a leanSphincs key of 39 bytes, of 41, with a zero root, empty
         bytes[4] memory bad = [
-            abi.encodePacked(bytes18(keccak256("seed")), bytes17(keccak256("root"))),
+            abi.encodePacked(bytes20(keccak256("seed")), bytes19(keccak256("root"))),
             abi.encodePacked(good, hex"00"),
-            abi.encodePacked(bytes18(keccak256("seed")), bytes18(0)),
+            abi.encodePacked(bytes20(keccak256("seed")), bytes20(0)),
             bytes("")
         ];
         for (uint256 i = 0; i < bad.length; i++) {
@@ -122,7 +122,7 @@ contract LeanAccountTest is Setup {
     function test_initialize_onlyOnceAndNotTheImplementation() public {
         IPortableAccountCore.Signer[] memory signers = _hybridSigners(alice, _key("alice"));
         IPortableAccountCore.Signer[] memory mallory =
-            _leanSphincsSigners(bytes18(keccak256("m")), bytes18(keccak256("m")));
+            _leanSphincsSigners(bytes20(keccak256("m")), bytes20(keccak256("m")));
         LeanAccountWith4337 account = _create(signers);
 
         vm.expectRevert(IPortableAccountCore.AlreadyInitialized.selector);
@@ -257,7 +257,9 @@ contract LeanAccountTest is Setup {
 
         vm.expectCall(address(1), abi.encode(hash), 1);
         vm.expectCall(
-            address(leanSphincs), abi.encodeCall(leanSphincs.verify, (key.pkSeed, key.pkRoot, hash, 0, pq)), 1
+            address(leanSphincs),
+            abi.encodeCall(leanSphincs.verify, (_publicKey(key), abi.encodePacked(hash, bytes8(0)), pq)),
+            1
         );
         vm.prank(address(entryPoint));
         assertEq(account.validateUserOp(op, hash, 0), SIG_VALIDATION_FAILED);
@@ -716,7 +718,9 @@ contract LeanAccountTest is Setup {
 
         assertEq(_validate(account, keccak256("another operation"), signatures), SIG_VALIDATION_FAILED, "another hash");
         assertEq(
-            _validate(account, userOpHash, _pack(_ecdsa(aliceKey, userOpHash), key.sign(userOpHash, 0x00000001))),
+            _validate(
+                account, userOpHash, _pack(_ecdsa(aliceKey, userOpHash), key.sign(userOpHash, 0x0000000000000001))
+            ),
             SIG_VALIDATION_FAILED,
             "a leanSphincs signature of another end of message"
         );
@@ -724,8 +728,8 @@ contract LeanAccountTest is Setup {
 
     function testFuzz_validateUserOp_failsOnAnyBytes(
         address owner,
-        bytes18 pkSeed,
-        bytes18 pkRoot,
+        bytes20 pkSeed,
+        bytes20 pkRoot,
         bytes32 userOpHash,
         bytes memory junk
     ) public {
@@ -737,8 +741,8 @@ contract LeanAccountTest is Setup {
     /// The account passes correctly framed random bytes to both verifiers and refuses the operation.
     function testFuzz_validateUserOp_failsOnAnyBytesOfTheRightShape(
         address owner,
-        bytes18 pkSeed,
-        bytes18 pkRoot,
+        bytes20 pkSeed,
+        bytes20 pkRoot,
         bytes32 userOpHash,
         uint256 salt
     ) public {
@@ -751,8 +755,9 @@ contract LeanAccountTest is Setup {
         for (uint256 i = 0; pq.length < LEAN_SPHINCS_SIGNATURE; i++) {
             pq = bytes.concat(pq, keccak256(abi.encode(salt, i)));
         }
+        uint256 length = LEAN_SPHINCS_SIGNATURE;
         assembly ("memory-safe") {
-            mstore(pq, 5646)
+            mstore(pq, length)
         }
         assertEq(_validate(account, userOpHash, _pack(ecdsa, pq)), SIG_VALIDATION_FAILED);
     }
@@ -783,7 +788,7 @@ contract LeanAccountTest is Setup {
         assertEq(_validate(account, userOpHash, signatures), SIG_VALIDATION_SUCCESS);
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(account));
         // eight slots: the implementation of the proxy; the length of the list; the verifier and the key (20 bytes:
-        // one slot) of the ECDSA signer; the verifier and the key (36 bytes: its length, then two slots) of the
+        // one slot) of the ECDSA signer; the verifier and the key (40 bytes: its length, then two slots) of the
         // leanSphincs signer
         uint256 slots;
         for (uint256 i = 0; i < reads.length; i++) {
@@ -846,17 +851,17 @@ contract LeanAccountTest is Setup {
     function _referenceVector(string memory json, uint256 index)
         private
         pure
-        returns (bytes18 pkSeed, bytes18 pkRoot, bytes32 hash, bytes memory signature)
+        returns (bytes20 pkSeed, bytes20 pkRoot, bytes32 hash, bytes memory signature)
     {
         string memory at = string.concat(".vectors[", vm.toString(index), "].");
-        pkSeed = bytes18(vm.parseJsonBytes(json, string.concat(at, "pkSeed")));
-        pkRoot = bytes18(vm.parseJsonBytes(json, string.concat(at, "pkRoot")));
+        pkSeed = bytes20(vm.parseJsonBytes(json, string.concat(at, "pkSeed")));
+        pkRoot = bytes20(vm.parseJsonBytes(json, string.concat(at, "pkRoot")));
         hash = vm.parseJsonBytes32(json, string.concat(at, "userOpHash"));
         signature = vm.parseJsonBytes(json, string.concat(at, "signature"));
     }
 
     function test_validateUserOp_dummySignaturesTrackValidGasForReferenceVector() public {
-        (bytes18 pkSeed, bytes18 pkRoot, bytes32 hash, bytes memory pq) = _referenceVector(vm.readFile(KAT), 0);
+        (bytes20 pkSeed, bytes20 pkRoot, bytes32 hash, bytes memory pq) = _referenceVector(vm.readFile(KAT), 0);
         LeanAccountWith4337 account = _create(DefaultVerifiers.hybridSigners(alice, pkSeed, pkRoot));
         bytes memory ecdsa = _ecdsa(aliceKey, hash);
         bytes memory dummyPq = _dummyLeanSphincsSignature();
@@ -878,14 +883,14 @@ contract LeanAccountTest is Setup {
     }
 
     /// The signatures of leanSphincs's reference signer (script/kat.py), each of the message
-    /// userOpHash || 0x00000000 under a key of the standard profile: an account of that key alone accepts them,
+    /// userOpHash || 0x0000000000000000 under a key of the standard profile: an account of that key alone accepts them,
     /// and a default account accepts them with Alice's ECDSA signature.
     function test_kat_theAccountAcceptsTheReferenceSigner() public {
         string memory json = vm.readFile(KAT);
-        assertEq(vm.parseJsonBytes(json, ".messageSuffix"), hex"00000000");
+        assertEq(vm.parseJsonBytes(json, ".messageSuffix"), hex"0000000000000000");
         uint256 count;
         for (; vm.keyExistsJson(json, string.concat(".vectors[", vm.toString(count), "]")); count++) {
-            (bytes18 pkSeed, bytes18 pkRoot, bytes32 userOpHash, bytes memory signature) = _referenceVector(json, count);
+            (bytes20 pkSeed, bytes20 pkRoot, bytes32 userOpHash, bytes memory signature) = _referenceVector(json, count);
             assertEq(signature.length, LEAN_SPHINCS_SIGNATURE);
 
             LeanAccountWith4337 account = _create(_leanSphincsSigners(pkSeed, pkRoot));

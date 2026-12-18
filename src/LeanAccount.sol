@@ -27,7 +27,7 @@ contract LeanAccount is LeanAccountBase {
     function verifyInitialFrame(Signer[] calldata initial, uint256 deploymentNonce) external {
         require(msg.sender == FRAME_ENTRY_POINT, NotFrameEntryPoint());
         _requireInitial(initial, deploymentNonce);
-        _requireClaims(initial, _sigHash());
+        _requireTransactionClaims(initial);
         _approveFrame();
     }
 
@@ -75,7 +75,7 @@ contract LeanAccount is LeanAccountBase {
     /// @dev The relay's transaction approval alone cannot authorize an installation.
     function migrateWithClaim(address target, bytes calldata initData, uint256 deadline) external {
         bytes32 hash = _initialMigrationHash(target, initData, deadline);
-        _requireClaims(_signers(), hash);
+        _requireDigestClaims(hash);
         this.migrate(target, initData);
     }
 

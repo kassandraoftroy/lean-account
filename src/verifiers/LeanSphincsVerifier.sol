@@ -1,30 +1,26 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {ILeanSphincs} from "../interfaces/ILeanSphincs.sol";
+import {ILeanSphincs} from "lean-sphincs/ILeanSphincs.sol";
+import {LeanSphincs} from "lean-sphincs/LeanSphincs.sol";
 import {IVerifier} from "../interfaces/IVerifier.sol";
 import {IFrameVerifier} from "../interfaces/IFrameVerifier.sol";
 
 /// @title LeanSphincsVerifier
-/// @notice leanSphincs. The key is the public key, 36 bytes: the public seed `P` then the root, 18 bytes each.
-///         The signature is 5,646 bytes, of the 36-byte message
-///
-///             hash || 0x00000000
-///
-/// @dev    It puts the key and the hash in the words that upstream's verifier takes, and asks it: that contract
-///         answers false to anything that is not a signature.
+/// @notice leanSPHINCS:160-v1 uses a 40-byte public key (20-byte seed followed by a 20-byte root).
+///         The 6,772-byte signature covers the digest followed by eight zero bytes.
 contract LeanSphincsVerifier is IVerifier, IFrameVerifier {
     ILeanSphincs public immutable leanSphincs;
     /// @notice The proof frame verifier for the same leanSPHINCS parameters and key encoding.
     address public immutable frameVerifier;
 
-    /// @notice There is no code at the address of the leanSphincs verifier.
+    /// @notice The EVM verifier does not match the pinned upstream runtime.
     error NoLeanSphincs();
     /// @notice A proof frame verifier address is required.
     error NoFrameVerifier();
 
     constructor(ILeanSphincs leanSphincs_, address frameVerifier_) {
-        require(address(leanSphincs_).code.length != 0, NoLeanSphincs());
+        require(LeanSphincs.isValidVerifier(address(leanSphincs_)), NoLeanSphincs());
         // A protocol verifier can have no EVM bytecode.
         require(frameVerifier_ != address(0), NoFrameVerifier());
         leanSphincs = leanSphincs_;
@@ -33,22 +29,20 @@ contract LeanSphincsVerifier is IVerifier, IFrameVerifier {
 
     /// @dev A zero root is not a key: it is an argument left unset.
     function isKey(bytes calldata key) public pure returns (bool) {
-        return key.length == 36 && bytes18(key[18:]) != 0;
+        return key.length == LeanSphincs.PUBLIC_KEY_BYTES && bytes20(key[20:]) != 0;
     }
 
-    /// @dev A `bytes18` widens to a word with zeros after it, which is how the verifier takes the two halves of
-    ///      the key; the bytes 32 to 35 of the message are the zeros of `m1`.
     function verify(bytes calldata key, bytes32 hash, bytes calldata signature) external view returns (bytes4) {
-        // Use a zero key for invalid encodings so estimation still runs the verifier without slicing short keys.
+        // Even a placeholder key should run the verifier during gas estimation.
         bool validKey = isKey(key);
-        (bytes18 seed, bytes18 root) = validKey ? (bytes18(key[:18]), bytes18(key[18:])) : (bytes18(0), bytes18(0));
-        bool verified = leanSphincs.verify(seed, root, hash, 0, signature);
+        bytes memory pk = validKey ? key : new bytes(LeanSphincs.PUBLIC_KEY_BYTES);
+        bool verified = leanSphincs.verify(pk, abi.encodePacked(hash, bytes8(0)), signature);
         if (!validKey || !verified) return 0xffffffff;
         return this.verify.selector;
     }
 
-    function frameClaim(bytes calldata key) external view returns (address, bytes memory) {
-        if (!isKey(key)) return (address(0), "");
-        return (frameVerifier, key);
+    function frameClaim(bytes calldata key) external view returns (address, uint8, bytes memory) {
+        if (!isKey(key)) return (address(0), 0, "");
+        return (frameVerifier, 40, key);
     }
 }

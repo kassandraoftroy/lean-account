@@ -11,6 +11,10 @@ wallet such as [`LeanAccountWith4337`](src/LeanAccountWith4337.sol).
 Every initial signer is required. The default profile uses one ECDSA key and one leanSPHINCS key.
 Other ordered lists of verifier and key pairs are supported.
 
+This branch uses **40-byte leanSPHINCS keys**. Its native Frames path targets the
+[proposed EIP-8141 update](https://github.com/ethereum/EIPs/pull/12932). A chain implementing the
+older 36-byte verifier cannot validate these claims. The ERC-4337 path uses the standalone EVM verifier.
+
 ```text
     Initial signers + index → UniversalAccountFactory
                                 │
@@ -126,7 +130,8 @@ The `bootloader` field is `address(factory.initialImplementation())`. The deadli
 Anyone can submit **that exact installation** until expiry or the first rotation or migration.
 Setup sees the account itself as `msg.sender`. Avoid competing authorizations.
 
-**Packed signatures.** Each signer signs `digest`. Concatenate the big-endian `uint16` length and proof
+**Packed signatures.** ECDSA signs `digest` and leanSPHINCS signs `digest || bytes8(0)`.
+Concatenate the big-endian `uint16` length and proof
 for each signer in order. This route works without Frames, including for plain ERC-7913 verifiers
 accepted by the destination.
 
@@ -138,11 +143,11 @@ factory.createAndMigrateWithSig(initial, deploymentNonce, implementation, initDa
 `verify` magic value `0x024ad318` from every verifier. A legacy boolean response fails.
 
 **Native Frames claims.** Each initial signer supplies a [`PROOF` frame](https://eips.ethereum.org/EIPS/eip-8141#proof-frames)
-with `digest` as its explicit message. Use the verifier, key and proof encoding described under
+with the same explicit message it signed for packed verification. Use the encoding described under
 [Frames](#frames). A relay paying its own gas can use the following sequence.
 
 ```text
-PROOF   One claim per initial signer with message = digest
+PROOF   One claim per initial signer over digest (append eight zero bytes for leanSPHINCS)
 PROOF   Relay's own claims with message = 0
 VERIFY  Relay approves execution and payment
 SENDER  factory.createAndMigrateWithClaim(initial, deploymentNonce, implementation, initData, deadline)
@@ -172,10 +177,21 @@ The relay signs its outer transaction separately. In the 4337 path, installation
 the relay's operation. Check the operation result and installed code even if the bundle succeeded.
 Alice's own first UserOperation can still use nonce zero.
 
-The [relay tests](test/AccountBootloader.t.sol) encode a hybrid installation inside an ECDSA-only sender's
-UserOperation in 7,296 bytes, or 7,360 with the test paymaster. A second leanSPHINCS proof for the outer
-sender would exceed the [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562#limitations) 8,192-byte limit.
-These measurements do not establish public bundler acceptance.
+The [relay tests](test/AccountBootloader.t.sol) measure `abi.encode(op).length` for an ECDSA-only
+relay account using an ERC-7821 batch with empty wallet setup data. The
+[ERC-7562](https://eips.ethereum.org/EIPS/eip-7562#limitations) limit is 8,192 bytes.
+
+| Initial signers | Call inside the relay's UserOperation | Bytes |
+| --- | --- | ---: |
+| Hybrid | `createAndMigrateWithSig` | 8,416 |
+| Hybrid | `createAndMigrateWithSig` with test paymaster | 8,480 |
+| Hybrid | `migrateSigned` with test paymaster after separate `factory.create` | 8,032 |
+| PQ only | `createAndMigrateWithSig` without paymaster | 8,192 |
+
+For a hybrid account, use an ordinary relay transaction for atomic installation or deploy and
+initialize the proxy separately before relaying `migrateSigned`. The latter uses the same signed
+authorization. A direct `handleOps` transaction can also deliver the larger operations.
+The PQ-only example has no room for extra data. Check the final encoding and the bundler's policy.
 
 ### Default credential and address
 
@@ -186,8 +202,8 @@ leanSPHINCS EVM verifier. Clients constructing the list themselves should make t
 
 | Signer | EVM verifier address | Key bytes | Frames proof verifier |
 | --- | --- | --- | --- |
-| [`EcdsaVerifier`](src/verifiers/EcdsaVerifier.sol) | `0x0DdB9b0137405910e5f69682EC0b275e73acbafc` | 20-byte nonzero address | `0x81a1` |
-| [`LeanSphincsVerifier`](src/verifiers/LeanSphincsVerifier.sol) | `0x7866f1D939bCb0FD32e61762aE7f99090E32B5E0` | `bytes18 pkSeed` followed by `bytes18 pkRoot`, with a nonzero root | `0x81a3` |
+| [`EcdsaVerifier`](src/verifiers/EcdsaVerifier.sol) | `0xA4D8b5E9518Aa5969b713bc2d2F61aFA72857C7c` | 20-byte nonzero address | `0x81a1` |
+| [`LeanSphincsVerifier`](src/verifiers/LeanSphincsVerifier.sol) | `0x8B65d154C18d2C7c6657D96aD402AEB2f4F79091` | `bytes20 pkSeed` followed by `bytes20 pkRoot`, with a nonzero root | `0x81a3` |
 
 The [CREATE2](https://eips.ethereum.org/EIPS/eip-1014) address commits to the ordered list and index in
 the salt. The proxy constructor always receives the shared implementation and empty initialization data.
@@ -206,13 +222,12 @@ address account = Create2.computeAddress(salt, hash, address(factory));
 when the factory address and proxy init code (including the initial implementation address) match.
 Deploy the same verifiers, Frame helper and `UniversalAccountFactory` through the same
 deterministic deployer with the same salt. Pin the build, including compiler settings, metadata and dependencies.
-The address commits to the verifier addresses, key encodings and order. Both default adapters now return
-variable-length claim keys and have new addresses. Substituting them changes the salt even for the same
-key bytes and deployment index. The new Frame helper and shared account code also change the deterministic
-factory and implementation addresses and the proxy init code hash. **Keep the original factory and verifier
-addresses for existing predictions.** Adapters returning the old fixed `bytes32` claim key cannot be used
-for Frames with this version. Both new wallet implementations reject those adapters in `checkSigners`.
-Wallets using boolean verifiers must transition to ERC-7913 records before relying on this release's signature validation.
+Both default adapters now report the signed message length, so both adapter addresses change.
+The factory and initial implementation also change, which changes the proxy init code hash.
+**Keep the original factory and verifier addresses for existing predictions.** The new wallets require
+the new `frameClaim` response. A 36-byte key cannot be converted to the new profile by padding it.
+Even the same seed derives a different public key. Existing wallets and their signers need a compatible
+transition path. A direct migration with the old adapters fails `checkSigners`.
 The chain ID, wallet choice, setup data, payer and transport are absent from the creation inputs.
 
 **What stays local?** Each chain has its own code, signers and nonces. Rotating keys on L1 leaves the original
@@ -283,7 +298,7 @@ The app calls `account.isValidSignature(hash, signature)` with the **original** 
 | Frames | Exactly `0x01` | Checks one distinct native claim per signer over the same wrapped digest in this transaction. |
 
 For example, a filler can verify an order inline offchain, then submit the same signatures in
-[`PROOF` frames](#frames) with the wrapped digest as the explicit message. Convert inline ECDSA
+[`PROOF` frames](#frames) with the wrapped digest as the explicit message (append eight zero bytes for leanSPHINCS). Convert inline ECDSA
 `r || s || v` to `(v - 27) || r || s` and reuse the leanSPHINCS signature unchanged.
 Each settlement check can then pass `0x01`. The sender's transaction proof alone cannot authorize an order.
 Checking a message neither approves execution nor pays fees. Signers with only a Frames adapter
@@ -363,14 +378,16 @@ bundler support remain untested.
 
 ### Carter · sponsored setup before Frames
 
-An [EIP-7702](https://eips.ethereum.org/EIPS/eip-7702) delegation, initialization and first action can be
-sponsored in one bundle even when the EOA holds zero ETH.
+An [EIP-7702](https://eips.ethereum.org/EIPS/eip-7702) delegation and initialization can be sponsored
+even when the EOA holds zero ETH. With the [test paymaster](test/SponsoredSetup.t.sol), hybrid setup
+alone takes **7,968 bytes**. Send the first action in a subsequent UserOperation. PQ-only setup with
+the example counter increment takes **8,128 bytes**. Larger calls or paymaster data may need a separate operation.
 
 1. The original EOA signs the delegation to `LeanAccountWith4337` and separately signs
    `implementation.sponsoredSetupHash(eoa, signers)`. The EIP-712 domain remains `LeanAccount` version `1`
    with the chain ID and EOA as `verifyingContract`. The message binds the implementation and ordered keys.
 2. Set `initCode` to the 20-byte `bytes20(hex"7702")` marker followed by the ABI call to
-   `initializeSponsored4337(signers, setupSignature)`. Include the paymaster and first action.
+   `initializeSponsored4337(signers, setupSignature)`. Include the paymaster. Leave `callData` empty for setup alone.
    Every incoming signer signs the UserOperation hash, which substitutes the delegate for the marker.
 3. Submit the operation with [`eip7702Auth`](https://eips.ethereum.org/EIPS/eip-4337#support-for-eip-7702-authorizations).
    Only the EntryPoint's `SenderCreator` may invoke the sponsored initializer on the delegated EOA.
@@ -401,8 +418,8 @@ Check `supportsExecutionMode(mode)` before signing. The wallet does not support 
 Each signer signs the EntryPoint's `userOpHash` for ordinary operations or the
 [validation update digest](#validation-updates-on-erc-4337) for mandatory changes. Both bind the chain,
 account and EntryPoint. Encode a two-byte big-endian length and signature per signer in `signers()` order.
-ECDSA uses `r || s || v` over the digest. leanSPHINCS signs `digest || 0x00000000`. Before any update
-prefix, hybrid signatures occupy 5,715 bytes and PQ-only signatures occupy 5,648 bytes.
+ECDSA uses `r || s || v` over the digest. leanSPHINCS signs `digest || bytes8(0)`. Before any update
+prefix, hybrid signatures occupy 6,841 bytes and PQ-only signatures occupy 6,774 bytes.
 
 **Gas estimation.** Following [ERC-4337](https://eips.ethereum.org/EIPS/eip-4337#smart-contract-account-interface),
 validation checks each complete length-prefixed proof even if an earlier signer fails. The default adapters
@@ -468,23 +485,32 @@ execution-time migration route because `SETSELFDELEGATE` takes effect at the end
 
 ### Frames
 
-This implementation targets the [December 17 EIP-8141 draft](https://github.com/ethereum/EIPs/blob/17e50434e1fa956e166e6904da52d7d704b8ed87/EIPS/eip-8141.md).
-The helper passes `HASCLAIM(verifier, offset, length)` a memory slice containing
-`uint8(key.length) || uint8(32) || key || digest`. The adapter supplies a nonzero 32–64 byte claim key.
-Both native schemes use 32-byte messages. Claim errors identify the key by its Keccak-256 hash.
+The native path models [EIP-8141 PR #12932](https://github.com/ethereum/EIPs/pull/12932)
+at [`4cebdca`](https://github.com/soispoke/EIPs/blob/4cebdca7c381465dfe83f761be46786e8c63489c/EIPS/eip-8141.md).
+The [published draft](https://eips.ethereum.org/EIPS/eip-8141#protocol-verifiers) still assigns
+`0x81a3` the older scheme. Check support on the target chain before using a Frames-only wallet.
 
-A `PROOF` frame proves a `(verifier, key, message)` claim. For an operation, its zero message selects the
-canonical transaction signing hash. `verifyFrame()` checks `HASCLAIM` for every active signer against that hash
-and calls `APPROVE` for the scope requested by the frame. The protocol then executes the `SENDER` frames as the
-account. The account adapters define which claims to check through
-[`IFrameVerifier`](src/interfaces/IFrameVerifier.sol).
+[`IFrameVerifier.frameClaim(key)`](src/interfaces/IFrameVerifier.sol) returns
+`(proofVerifier, messageLength, claimKey)`. The key must be 32–64 bytes and nonzero.
+The helper passes `HASCLAIM` the verifier and the claim, including both length bytes.
+Claim errors identify the key by its Keccak-256 hash.
 
-The following byte strings are the resolved claims followed by their proofs. ECDSA uses a left-padded
-address and recovery ID 0 or 1. The leanSPHINCS claim carries the full 36-byte public key.
+| Purpose | ECDSA message (32 bytes) | leanSPHINCS message (40 bytes) |
+| --- | --- | --- |
+| Frame transaction | First 32 bytes of the signing hash | Full 40-byte signing hash |
+| Explicit installation or ERC-1271 claim | EIP-712 digest | EIP-712 digest followed by eight zero bytes |
+
+Wallets compute the [transaction signing hash](https://github.com/ethereum/EIPs/pull/12954) using
+SHAKE256 with 40 bytes of output. In both `PROOF` and [`HASCLAIM`](https://github.com/ethereum/EIPs/pull/12958),
+32 or 40 zero bytes select the corresponding prefix of that hash. For transaction approval the account
+queries with zeros and the protocol resolves the hash. For installation and ERC-1271 it queries with
+the explicit digest above and rejects a zero digest. See the [mixed-signature vector](https://github.com/soispoke/EIPs/blob/4cebdca7c381465dfe83f761be46786e8c63489c/assets/eip-8141/mixed-signatures.json).
+
+The resolved claims followed by their proofs have these encodings. ECDSA uses recovery ID 0 or 1.
 
 ```text
-0x81a1   0x2020 || leftpad32(owner) || digest || v || r || s
-0x81a3   0x2420 || pkSeed || pkRoot || digest || signature (5,646 bytes)
+0x81a1   0x2020 || leftpad32(owner) || message32 || v || r || s
+0x81a3   0x2828 || pkSeed || pkRoot || message40 || signature (6,772 bytes)
 ```
 
 To rotate keys on either wallet, supply claims from every current and proposed signer, then call
@@ -506,7 +532,9 @@ import remappings because auto-detecting nested test dependencies can change met
 forge test
 forge test --isolate -vv
 python3 script/kat.py --check
-python3 script/yul.py --check
+# Only needed to reproduce the checked-in Frames bytecode
+go install github.com/fjl/geas/cmd/geas@v0.3.3
+GEAS="$(go env GOPATH)/bin/geas" python3 script/yul.py --check
 ```
 
 If needed, pass `forge test --use /path/to/solc-0.8.33` and set `SOLC` to that executable for `script/yul.py`.
@@ -532,16 +560,17 @@ It separately checks the generated instruction helper and contract proof verifie
 transaction signing hash and uses Prague delegation for dispatch. It does not validate network transaction
 encoding, actual `0xef0101` dispatch, live inclusion or live Frame gas budgets.
 
-The upstream verifier and reference signer come from
-[`ethereum/lean-sphincs`](https://github.com/ethereum/lean-sphincs) at
-`79f5ff35279a9925965e460dd00649b293465926`. The pinned profile is `leanSPHINCS:n18:h5.5.18:k16a10w16v36T340`.
-Upstream labels this revision under audit and unsuitable for production. The scheme specifies 340,000 signatures
-for a standard key and 32,610,000 for an automated key. Distinct signed digests count across transports,
-including operations that never land and signer-possession proofs.
+The standalone Geas verifier and reference signer come from
+[`ethereum/lean-sphincs` at `99e1585`](https://github.com/ethereum/lean-sphincs/tree/99e1585a063599c699666c7aadd11cca65e14eed).
+The pinned profile is `leanSPHINCS:160-v1`. Upstream labels it under audit and unsuitable for production.
+Upstream specifies **130,687 signing requests per standard key** or **33,981,680 per automated key**.
+Count requests across devices and transports, including repeats, failures and proofs of possession.
+The verifier does not enforce these limits.
 
-The test suite checks the upstream verifier hash against the one pinned in [`script/yul.py`](script/yul.py).
-That script generates an optional contract `PROOF` verifier for the same scheme and embeds the Yul helper used
-to issue Frame instructions.
+[`script/yul.py`](script/yul.py) checks the upstream Geas source hash and reproduces both shipped
+bytecode files. It builds the [Frames proof verifier](yul/LeanSphincsProof.eas) from the same
+verification logic with compact input and revert-on-failure semantics. Tests use that code to model
+the proposed protocol verifier. The deployment script only needs the checked-in bytecode.
 
 ## Deployment
 
@@ -551,7 +580,7 @@ After checking the chain and using a test key, run the deployment script for the
 forge script script/Deploy.s.sol --rpc-url "$RPC_URL" --broadcast --slow --private-key "$KEY"
 ```
 
-[`Deploy.s.sol`](script/Deploy.s.sol) first deploys or reuses `EcdsaVerifier`, `LeanSphincs` and
+[`Deploy.s.sol`](script/Deploy.s.sol) first deploys or reuses `EcdsaVerifier`, the upstream Geas verifier and
 `LeanSphincsVerifier` through the shared [CREATE2 deployer](https://eips.ethereum.org/EIPS/eip-7997) with zero
 salt. It checks all three addresses and code hashes, including on reruns. To deploy only these dependencies,
 add `--sig "deployVerifiers()"` to the command above.

@@ -16,7 +16,8 @@ import {LeanAccount} from "../../src/LeanAccount.sol";
 import {UniversalAccountFactory} from "../../src/UniversalAccountFactory.sol";
 import {DefaultVerifiers} from "../../src/libraries/DefaultVerifiers.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {ILeanSphincs} from "../../src/interfaces/ILeanSphincs.sol";
+import {ILeanSphincs} from "lean-sphincs/ILeanSphincs.sol";
+import {LeanSphincs} from "lean-sphincs/LeanSphincs.sol";
 import {LeanSphincsVerifier} from "../../src/verifiers/LeanSphincsVerifier.sol";
 import {FrameCode} from "../../src/libraries/FrameCode.sol";
 import {LeanSphincsSigner} from "./LeanSphincsSigner.sol";
@@ -34,7 +35,7 @@ contract Counter {
 abstract contract Setup is Test {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
 
-    uint256 constant LEAN_SPHINCS_SIGNATURE = 5646;
+    uint256 constant LEAN_SPHINCS_SIGNATURE = LeanSphincs.SIGNATURE_BYTES;
     uint256 constant ECDSA_SIGNATURE = 65;
     bytes32 constant BATCH_MODE = bytes32(bytes1(0x01));
     string constant KAT = "test/fixtures/kat.json";
@@ -49,7 +50,7 @@ abstract contract Setup is Test {
 
     EntryPoint entryPoint;
     ILeanSphincs leanSphincs;
-    /// yul/LeanSphincsProof.yul: leanSphincs as the verifier of a PROOF frame.
+    /// yul/LeanSphincsProof.eas: leanSphincs as the verifier of a PROOF frame.
     address leanSphincsProof;
     address internal frameHelper;
     IVerifier leanSphincsVerifier;
@@ -94,8 +95,7 @@ abstract contract Setup is Test {
 
     // ------------------------------------------------------------------ keys and signatures
 
-    /// A leanSphincs key of the test signer, which keeps 2^5 leaves of the top tree: 17,000 hashes to make, and
-    /// 8,000 more per signature than a key that keeps them all.
+    /// The test signer keeps only 2^5 leaves of the top tree to speed up key generation.
     function _key(string memory label) internal pure returns (LeanSphincsSigner.Key memory) {
         return LeanSphincsSigner.keygen(keccak256(bytes(label)), 5);
     }
@@ -148,7 +148,7 @@ abstract contract Setup is Test {
         return DefaultVerifiers.hybridSigners(owner, key.pkSeed, key.pkRoot);
     }
 
-    function _leanSphincsSigners(bytes18 seed, bytes18 root)
+    function _leanSphincsSigners(bytes20 seed, bytes20 root)
         internal
         view
         returns (IPortableAccountCore.Signer[] memory)

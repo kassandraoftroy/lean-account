@@ -13,11 +13,13 @@ import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
 
 contract AccountBootloaderTest is Setup {
-    bytes18 constant SEED = bytes18(keccak256("seed"));
-    bytes18 constant ROOT = bytes18(keccak256("root"));
+    using LeanSphincsSigner for LeanSphincsSigner.Key;
+
+    bytes20 constant SEED = bytes20(keccak256("seed"));
+    bytes20 constant ROOT = bytes20(keccak256("root"));
 
     /// External boundary for testing the optional profile's library checks.
-    function checkedHybrid(address owner, bytes18 root) external view {
+    function checkedHybrid(address owner, bytes20 root) external view {
         DefaultVerifiers.hybridSigners(owner, SEED, root);
     }
 
@@ -68,18 +70,66 @@ contract AccountBootloaderTest is Setup {
             (initial, deploymentNonce, target, "", deadline, _hybrid(aliceKey, key, digest))
         );
 
+        op = _relayOperation(address(factory), install, paymasterAndData);
+        // The atomic hybrid relay exceeds the public mempool size limit. These tests use handleOps directly.
+        assertEq(abi.encode(op).length, paymasterAndData.length == 0 ? 8416 : 8480);
+    }
+
+    function _relayOperation(address target, bytes memory install, bytes memory paymasterAndData)
+        private
+        returns (PackedUserOperation memory op)
+    {
         (address owner, uint256 ownerKey) = makeAddrAndKey("relayer");
         Core.Signer[] memory relaySigners = new Core.Signer[](1);
         relaySigners[0] = _signer(ecdsaVerifier, abi.encodePacked(owner));
         address relayer = address(_create(relaySigners));
-        op = _op(relayer, "", _singleCall(address(factory), 0, install));
-        // Signature verification for Alice and proxy deployment happen in execution.
+        op = _op(relayer, "", _singleCall(target, 0, install));
+        // Signature verification for Alice happens in execution.
         op.accountGasLimits = bytes32((uint256(200_000) << 128) | 1_000_000);
         op.preVerificationGas = 450_000;
         op.paymasterAndData = paymasterAndData;
         op.signature = _pack(_ecdsa(ownerKey, entryPoint.getUserOpHash(op)));
         emit log_named_uint("relayed installation, abi.encode(op) bytes", abi.encode(op).length);
+    }
+
+    function test_pqOnlyRelayFitsExactlyWithoutPaymaster() public {
+        LeanSphincsSigner.Key memory key = _key("PQ relay");
+        Core.Signer[] memory initial = _leanSphincsSigners(key.pkSeed, key.pkRoot);
+        address predicted = factory.getAddress(initial, 0);
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 digest = initialImplementation.migrationHash(predicted, address(implementation), "", deadline);
+        bytes memory install = abi.encodeCall(
+            factory.createAndMigrateWithSig,
+            (initial, 0, address(implementation), "", deadline, _pack(key.sign(digest, 0)))
+        );
+        PackedUserOperation memory op = _relayOperation(address(factory), install, "");
+        assertEq(abi.encode(op).length, 8192);
+        _handle(op);
+        assertEq(LeanAccount(payable(predicted)).implementation(), address(implementation));
+        _assertSigners(Core(predicted), initial);
+    }
+
+    function test_predeploymentKeepsSponsoredHybridRelayWithinSizeLimit() public {
+        LeanSphincsSigner.Key memory key = _key("split relay");
+        Core.Signer[] memory initial = _hybridSigners(alice, key);
+        address predicted = factory.getAddress(initial, 0);
+        uint256 deadline = block.timestamp + 1 hours;
+        bytes32 digest = initialImplementation.migrationHash(predicted, address(implementation), "", deadline);
+        bytes memory install = abi.encodeCall(
+            LeanAccount.migrateSigned, (address(implementation), "", deadline, _hybrid(aliceKey, key, digest))
+        );
+        // Anyone can record the committed signer list before the relay delivers the same authorization.
+        assertEq(factory.create(initial, 0), predicted);
+        TestPaymasterAcceptAll sponsor = new TestPaymasterAcceptAll(entryPoint);
+        sponsor.deposit{value: 1 ether}();
+        PackedUserOperation memory op =
+            _relayOperation(predicted, install, abi.encodePacked(address(sponsor), uint128(100_000), uint128(0)));
         assertLe(abi.encode(op).length, 8192);
+        vm.deal(op.sender, 0);
+        _handle(op);
+        assertEq(LeanAccount(payable(predicted)).implementation(), address(implementation));
+        assertLt(sponsor.getDeposit(), 1 ether);
+        _assertSigners(Core(predicted), initial);
     }
 
     function test_relayerPaysForInstallationThenAliceCanSendHerOwnUserOp() public {
@@ -102,6 +152,7 @@ contract AccountBootloaderTest is Setup {
         vm.deal(predicted, 2 ether);
         op = _pay(account, 1 ether);
         op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
+        assertLe(abi.encode(op).length, 8192);
         _handle(op);
         assertEq(entryPoint.getNonce(address(account), 0), 1);
         assertEq(recipient.balance, 1 ether);

@@ -3,7 +3,8 @@ pragma solidity ^0.8.28;
 
 import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
 import {IERC7913SignatureVerifier} from "@openzeppelin/contracts/interfaces/IERC7913.sol";
-import {ILeanSphincs} from "../src/interfaces/ILeanSphincs.sol";
+import {ILeanSphincs} from "lean-sphincs/ILeanSphincs.sol";
+import {LeanSphincs} from "lean-sphincs/LeanSphincs.sol";
 import {SignerValidation} from "../src/libraries/SignerValidation.sol";
 import {LeanSphincsVerifier} from "../src/verifiers/LeanSphincsVerifier.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
@@ -93,18 +94,19 @@ contract VerifiersTest is Setup {
     // ------------------------------------------------------------------ leanSphincs
 
     function test_leanSphincs_isKey() public view {
-        bytes18 seed = bytes18(keccak256("seed"));
-        bytes18 root = bytes18(keccak256("root"));
+        bytes20 seed = bytes20(keccak256("seed"));
+        bytes20 root = bytes20(keccak256("root"));
         assertTrue(leanSphincsVerifier.isKey(abi.encodePacked(seed, root)));
-        assertTrue(leanSphincsVerifier.isKey(abi.encodePacked(bytes18(0), root)), "a zero seed is a seed");
-        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(seed, bytes18(0))), "a zero root");
-        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(seed, bytes17(root))), "35 bytes");
-        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(seed, root, hex"00")), "37 bytes");
+        assertTrue(leanSphincsVerifier.isKey(abi.encodePacked(bytes20(0), root)), "a zero seed is a seed");
+        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(seed, bytes20(0))), "a zero root");
+        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(seed, bytes19(root))), "39 bytes");
+        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(seed, root, hex"00")), "41 bytes");
+        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(bytes18(seed), bytes18(root))), "legacy 36-byte key");
         assertFalse(leanSphincsVerifier.isKey(abi.encode(seed, root)), "two words");
         assertFalse(leanSphincsVerifier.isKey(""), "nothing");
     }
 
-    /// The message is the hash, then four zero bytes: what the verifier accepts is what leanSphincs accepts for
+    /// The message is the hash, then eight zero bytes: what the verifier accepts is what leanSphincs accepts for
     /// (hash, 0), and a signature of the same hash with another end is refused.
     function test_leanSphincs_verify() public view {
         LeanSphincsSigner.Key memory key = _key("alice");
@@ -112,17 +114,21 @@ contract VerifiersTest is Setup {
         bytes32 hash = keccak256("an operation");
         bytes memory signature = key.sign(hash, 0);
         assertEq(signature.length, LEAN_SPHINCS_SIGNATURE);
-        assertTrue(leanSphincs.verify(key.pkSeed, key.pkRoot, hash, 0, signature));
+        assertTrue(leanSphincs.verify(publicKey, abi.encodePacked(hash, bytes8(0)), signature));
         assertEq(leanSphincsVerifier.verify(publicKey, hash, signature), VALID);
 
         assertEq(
             leanSphincsVerifier.verify(publicKey, keccak256("another operation"), signature), INVALID, "another hash"
         );
         assertEq(
-            leanSphincsVerifier.verify(publicKey, hash, key.sign(hash, 0x00000001)), INVALID, "another end of message"
+            leanSphincsVerifier.verify(publicKey, hash, key.sign(hash, 0x0000000000000001)),
+            INVALID,
+            "another end of message"
         );
         assertEq(
-            leanSphincsVerifier.verify(publicKey, hash, key.sign(hash, 0x80000000)), INVALID, "another end of message"
+            leanSphincsVerifier.verify(publicKey, hash, key.sign(hash, 0x8000000000000000)),
+            INVALID,
+            "another end of message"
         );
         assertEq(leanSphincsVerifier.verify(_publicKey(_key("mallory")), hash, signature), INVALID, "another key");
         assertEq(
@@ -133,12 +139,12 @@ contract VerifiersTest is Setup {
         assertEq(
             leanSphincsVerifier.verify(abi.encodePacked(publicKey, hex"00"), hash, signature),
             INVALID,
-            "37 bytes of key"
+            "41 bytes of key"
         );
-        assertEq(leanSphincsVerifier.verify(abi.encodePacked(key.pkSeed), hash, signature), INVALID, "18 bytes of key");
+        assertEq(leanSphincsVerifier.verify(abi.encodePacked(key.pkSeed), hash, signature), INVALID, "20 bytes of key");
         assertEq(leanSphincsVerifier.verify("", hash, signature), INVALID, "no key");
         assertEq(
-            leanSphincsVerifier.verify(abi.encodePacked(key.pkSeed, bytes18(0)), hash, signature),
+            leanSphincsVerifier.verify(abi.encodePacked(key.pkSeed, bytes20(0)), hash, signature),
             INVALID,
             "a zero root"
         );
@@ -153,16 +159,17 @@ contract VerifiersTest is Setup {
     function test_leanSphincs_invalidKeysStillRunVerification() public {
         bytes32 hash = keccak256("estimate");
         bytes memory signature = _dummyLeanSphincsSignature();
-        bytes memory data = abi.encodeCall(ILeanSphincs.verify, (0, 0, hash, 0, signature));
+        bytes memory data =
+            abi.encodeCall(ILeanSphincs.verify, (new bytes(40), abi.encodePacked(hash, bytes8(0)), signature));
         vm.expectCall(address(leanSphincs), data, 3);
         // Even a successful backend result cannot authorize an invalid key.
         vm.mockCall(address(leanSphincs), data, abi.encode(true));
-        assertEq(leanSphincsVerifier.verify(new bytes(36), hash, signature), INVALID);
+        assertEq(leanSphincsVerifier.verify(new bytes(40), hash, signature), INVALID);
         assertEq(leanSphincsVerifier.verify("", hash, signature), INVALID);
-        assertEq(leanSphincsVerifier.verify(new bytes(37), hash, signature), INVALID);
+        assertEq(leanSphincsVerifier.verify(new bytes(41), hash, signature), INVALID);
     }
 
-    /// The signatures of leanSphincs's reference signer (script/kat.py), each of hash || 0x00000000.
+    /// The signatures of leanSphincs's reference signer (script/kat.py), each of hash || 0x0000000000000000.
     function test_leanSphincs_verifiesTheReferenceSigner() public view {
         string memory json = vm.readFile(KAT);
         for (uint256 i = 0; i < 3; i++) {
@@ -183,37 +190,28 @@ contract VerifiersTest is Setup {
         assertEq(address(LeanSphincsVerifier(address(leanSphincsVerifier)).leanSphincs()), address(leanSphincs));
         vm.expectRevert(LeanSphincsVerifier.NoLeanSphincs.selector);
         new LeanSphincsVerifier(ILeanSphincs(makeAddr("nothing")), leanSphincsProof);
+        vm.expectRevert(LeanSphincsVerifier.NoLeanSphincs.selector);
+        new LeanSphincsVerifier(ILeanSphincs(address(ecdsaVerifier)), leanSphincsProof);
     }
 
     // ------------------------------------------------------------------ the code
 
-    /// The verifier is the file of the submodule lib/lean-sphincs that upstream measured (evm/gas.json), and the
-    /// one yul/LeanSphincsProof.yul was generated from (script/yul.py pins this SHA-256).
     function test_leanSphincsIsUpstreams() public view {
-        bytes32 hash = sha256(bytes(vm.readFile("lib/lean-sphincs/evm/src/LeanSphincs.sol")));
-        assertEq(hash, 0x14f995ed9b5671a00c65781442a3e3b9907699c2b613ade9083929585a9beff0);
-        string memory gas = vm.readFile("lib/lean-sphincs/evm/gas.json");
-        assertEq(vm.parseJsonString(gas, ".verifier_sha256"), _hex(hash));
+        bytes memory code = vm.parseBytes(vm.readFile("lib/lean-sphincs/evm/bytecode/leansphincs.hex"));
+        assertEq(address(leanSphincs).codehash, LeanSphincs.RUNTIME_CODEHASH);
+        assertEq(address(leanSphincs).code, code);
     }
 
-    function _hex(bytes32 value) internal pure returns (string memory) {
-        bytes memory digits = "0123456789abcdef";
-        bytes memory out = new bytes(64);
-        for (uint256 i = 0; i < 32; i++) {
-            out[2 * i] = digits[uint8(value[i]) >> 4];
-            out[2 * i + 1] = digits[uint8(value[i]) & 15];
-        }
-        return string(out);
-    }
-
-    /// The number of each instruction in the code at `a`, read in a line: the bytes a PUSH carries are skipped,
-    /// and so is the metadata solc appends (with the INVALID before it).
+    /// Skip PUSH data and Solidity metadata. The upstream Geas verifier has no metadata.
     function _instructions(address a) internal view returns (uint256[256] memory count) {
         bytes memory code = a.code;
-        uint256 end = code.length - 2 - ((uint256(uint8(code[code.length - 2])) << 8) | uint8(code[code.length - 1]));
-        assertEq(uint8(code[end]), 0xa2, "the metadata: a CBOR map of two entries");
-        assertEq(uint8(code[end - 1]), 0xfe, "INVALID before the metadata");
-        for (uint256 i = 0; i < end - 1; i++) {
+        uint256 end = code.length;
+        if (a != address(leanSphincs)) {
+            end -= 2 + ((uint256(uint8(code[end - 2])) << 8) | uint8(code[end - 1]));
+            assertEq(uint8(code[end]), 0xa2, "the metadata: a CBOR map of two entries");
+            assertEq(uint8(code[--end]), 0xfe, "INVALID before the metadata");
+        }
+        for (uint256 i = 0; i < end; i++) {
             uint8 op = uint8(code[i]);
             count[op]++;
             if (op >= 0x60 && op <= 0x7f) i += op - 0x5f;
