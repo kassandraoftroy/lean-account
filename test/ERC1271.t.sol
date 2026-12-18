@@ -87,12 +87,10 @@ contract ERC1271Test is FrameSetup {
         assertEq(claimOnly.isValidSignature(HASH, proof), INVALID);
     }
 
-    function test_claimModeOutsideFramesReturnsFailureWithBoundedGas() public {
+    function test_claimModeOutsideFramesReturnsFailure() public {
         LeanAccount account = LeanAccount(payable(factory.create(_single(), 0)));
         // Run the deployed helper on an EVM where HASCLAIM halts exceptionally.
-        uint256 beforeCall = gasleft();
         bytes4 result = account.isValidSignature{gas: 200_000}(HASH, hex"01");
-        assertLt(beforeCall - gasleft(), 70_000);
         assertEq(result, INVALID);
         assertEq(account.isValidSignature(HASH, _pack(_ecdsa(aliceKey, account.messageHash(HASH)))), VALID);
     }

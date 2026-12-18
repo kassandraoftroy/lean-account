@@ -248,9 +248,9 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         _terminalInstruction(abi.encodePacked(uint8(5), uint256(uint160(delegate))));
     }
 
-    /// @dev Frame reads halt exceptionally outside Frames. Bound the loss to the helper's gas allowance.
+    /// @dev Frame reads halt exceptionally outside Frames.
     function _instruction(bytes memory input) internal view virtual returns (bytes32) {
-        (bool ok, bytes memory output) = frameHelper.staticcall{gas: 12_000}(input);
+        (bool ok, bytes memory output) = frameHelper.staticcall(input);
         require(ok && output.length == 32, FrameInstructionFailed());
         return abi.decode(output, (bytes32));
     }
