@@ -74,9 +74,14 @@ ABI and derivation for addresses predicted with a previous version, including pr
 
 Build `initial` from unique `(verifier, key)` pairs.
 [`factory.getAddress(initial, deploymentNonce)`](src/interfaces/IUniversalAccountFactory.sol) checks for deployed
-verifier code, nonempty keys and a nonempty list. Before sending funds, check the actual verifier code,
-key encoding, and the intended wallet's `checkSigners(initial)`. The factory cannot check scheme-specific
-key validity. For native Frames use, each key must resolve to a distinct, supported proof claim.
+verifier code, nonempty keys, a nonempty list and exact duplicate records. It also calls the optional `isKey`
+extension with bounded gas and rejects an explicit `false`. Missing methods, reverts and malformed responses are
+ignored so plain ERC-7913 verifiers remain supported.
+
+Before sending funds, check the actual verifier code, key encoding and the intended wallet's
+`checkSigners(initial)`. A key accepted by its verifier may still be incompatible with the wallet. For native
+Frames use, each key must resolve to a distinct, supported proof claim. For a plain ERC-7913 signed installation,
+simulate the complete installation before prefunding.
 
 ### Use the address directly with Frames
 

@@ -44,6 +44,23 @@ contract DifferentLayout is IPortableImplementation {
     }
 }
 
+contract OptionalKeyCheckResponse {
+    uint256 private immutable MODE;
+
+    constructor(uint256 mode) {
+        MODE = mode;
+    }
+
+    fallback(bytes calldata) external returns (bytes memory output) {
+        if (MODE == 0) revert();
+        if (MODE == 1) return hex"00";
+        if (MODE == 2) return abi.encode(uint256(2));
+        assembly ("memory-safe") {
+            for {} 1 {} {}
+        }
+    }
+}
+
 contract GenericBootloaderTest is Setup {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
 
@@ -232,6 +249,32 @@ contract GenericBootloaderTest is Setup {
         factory.getAddress(list, 0);
         vm.expectPartialRevert(Core.DuplicateSigner.selector);
         factory.create(list, 0);
+    }
+
+    function test_getAddressRejectsKeysExplicitlyRejectedByDefaultVerifiers() public {
+        Core.Signer[] memory list = _single();
+        list[0].key = abi.encode(alice);
+        vm.expectPartialRevert(Core.InvalidKey.selector);
+        factory.getAddress(list, 0);
+
+        list[0].key = abi.encodePacked(alice);
+        assertEq(factory.getAddress(list, 0), _expectedAddress(list, 0));
+
+        list[0] = _signer(leanSphincsVerifier, abi.encodePacked(bytes18(keccak256("seed")), bytes18(0)));
+        vm.expectPartialRevert(Core.InvalidKey.selector);
+        factory.getAddress(list, 0);
+
+        LeanSphincsSigner.Key memory key = _key("valid optional key check");
+        list[0] = _signer(leanSphincsVerifier, _publicKey(key));
+        assertEq(factory.getAddress(list, 0), _expectedAddress(list, 0));
+    }
+
+    function test_optionalKeyCheckIgnoresRevertsMalformedResponsesAndGasExhaustion() public {
+        Core.Signer[] memory list = new Core.Signer[](1);
+        for (uint256 mode; mode < 4; ++mode) {
+            list[0] = _signer(IVerifier(address(new OptionalKeyCheckResponse(mode))), "a key");
+            assertEq(factory.getAddress(list, mode), _expectedAddress(list, mode));
+        }
     }
 
     function test_plainERC7913WorksWithCompatibleWalletOnly() public {

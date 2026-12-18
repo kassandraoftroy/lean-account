@@ -6,11 +6,14 @@ import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
 import {LeanAccount} from "./LeanAccount.sol";
 import {IPortableAccountCore as Core} from "./interfaces/IPortableAccountCore.sol";
 import {IUniversalAccountFactory} from "./interfaces/IUniversalAccountFactory.sol";
+import {IVerifier} from "./interfaces/IVerifier.sol";
 
 /// @notice Creates portable accounts at the same address on chains with matching deployments.
 /// @dev Every proxy starts on LeanAccount. The ordered signers and wallet-selected index determine the salt.
 ///      The signers can choose any compatible destination without changing the address.
 contract UniversalAccountFactory is IUniversalAccountFactory {
+    uint256 private constant OPTIONAL_KEY_CHECK_GAS = 30_000;
+
     LeanAccount public immutable initialImplementation;
     bytes32 private immutable PROXY_HASH;
 
@@ -24,6 +27,7 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
     }
 
     function getAddress(Core.Signer[] calldata initial, uint256 deploymentNonce) external view returns (address) {
+        _checkOptionalKeys(initial);
         return Create2.computeAddress(_salt(initial, deploymentNonce), PROXY_HASH);
     }
 
@@ -78,6 +82,23 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
     {
         account = deploy(salt);
         LeanAccount(payable(account)).initializeProxy(initial, deploymentNonce);
+    }
+
+    /// @dev `isKey` is an optional extension. Reject only a successful, 32-byte zero response and bound the call
+    ///      so a verifier that reverts or consumes all forwarded gas cannot block generic address prediction.
+    function _checkOptionalKeys(Core.Signer[] calldata initial) private view {
+        for (uint256 i; i < initial.length; ++i) {
+            Core.Signer calldata signer = initial[i];
+            (bool ok, bytes memory answer) = address(signer.verifier).staticcall{gas: OPTIONAL_KEY_CHECK_GAS}(
+                abi.encodeCall(IVerifier.isKey, (signer.key))
+            );
+            if (!ok || answer.length != 32) continue;
+            uint256 value;
+            assembly ("memory-safe") {
+                value := mload(add(answer, 0x20))
+            }
+            require(value != 0, Core.InvalidKey(signer.verifier, signer.key));
+        }
     }
 
     function _salt(Core.Signer[] calldata initial, uint256 deploymentNonce) private view returns (bytes32) {
