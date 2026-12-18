@@ -96,6 +96,23 @@ contract FramesTest is FrameSetup {
         assertEq(address(account).balance, 9 ether);
     }
 
+    function test_hasClaimResolvesBothZeroQueriesAgainstExplicitProofs() public {
+        LeanSphincsSigner.Key memory key = _key("zero queries");
+        LeanAccountWith4337 account = _frameAccount(_hybridSigners(alice, key));
+        bytes32 head = _begin(address(account));
+        bytes8 tail = model.sigHashSuffix();
+
+        _proveEcdsa(aliceKey, head, head);
+        model.proofFrame40(leanSphincsProof, _publicKey(key), head, tail, key.sign(head, tail));
+        assertTrue(model.hasClaim(SECP256K1_VERIFIER, abi.encode(alice), 0));
+        bytes memory query = abi.encodePacked(hex"03", uint256(uint160(leanSphincsProof)), hex"2828", _publicKey(key));
+        assertEq(model.instruction(bytes.concat(query, new bytes(40))), bytes32(uint256(1)));
+        assertEq(model.instruction(bytes.concat(query, head, tail)), bytes32(uint256(1)));
+        assertEq(model.instruction(bytes.concat(query, head, bytes8(0))), bytes32(0));
+        assertEq(model.instruction(bytes.concat(query, new bytes(39))), bytes32(0));
+        _verify(account, APPROVE_EXECUTION_AND_PAYMENT);
+    }
+
     /// The claim of every signer, on the signature hash of this transaction, by the verifier its scheme names.
     function test_verifyFrame_needsTheClaimOfEverySigner() public {
         LeanSphincsSigner.Key memory key = _key("alice");

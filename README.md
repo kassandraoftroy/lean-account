@@ -486,13 +486,13 @@ execution-time migration route because `SETSELFDELEGATE` takes effect at the end
 ### Frames
 
 The native path models [EIP-8141 PR #12932](https://github.com/ethereum/EIPs/pull/12932)
-at [`ee55b43`](https://github.com/soispoke/EIPs/blob/ee55b43689c992616afdf5c4f83bf369ebd63d88/EIPS/eip-8141.md).
+at [`4cebdca`](https://github.com/soispoke/EIPs/blob/4cebdca7c381465dfe83f761be46786e8c63489c/EIPS/eip-8141.md).
 The [published draft](https://eips.ethereum.org/EIPS/eip-8141#protocol-verifiers) still assigns
 `0x81a3` the older scheme. Check support on the target chain before using a Frames-only wallet.
 
 [`IFrameVerifier.frameClaim(key)`](src/interfaces/IFrameVerifier.sol) returns
 `(proofVerifier, messageLength, claimKey)`. The key must be 32–64 bytes and nonzero.
-The helper passes `HASCLAIM` the verifier and the exact resolved claim, including both length bytes.
+The helper passes `HASCLAIM` the verifier and the claim, including both length bytes.
 Claim errors identify the key by its Keccak-256 hash.
 
 | Purpose | ECDSA message (32 bytes) | leanSPHINCS message (40 bytes) |
@@ -500,10 +500,11 @@ Claim errors identify the key by its Keccak-256 hash.
 | Frame transaction | First 32 bytes of the signing hash | Full 40-byte signing hash |
 | Explicit installation or ERC-1271 claim | EIP-712 digest | EIP-712 digest followed by eight zero bytes |
 
-An all-zero message of the chosen length in a `PROOF` frame selects the corresponding prefix of the
-transaction signing hash. The account reconstructs the full hash from `TXPARAM_SIG_HASH` and the last
-eight bytes of `TXPARAM_SIG_HASH_LAST32`. It checks every signer before calling `APPROVE` for the
-requested scope. The protocol then executes the `SENDER` frames as the account.
+Wallets compute the [transaction signing hash](https://github.com/ethereum/EIPs/pull/12954) using
+SHAKE256 with 40 bytes of output. In both `PROOF` and [`HASCLAIM`](https://github.com/ethereum/EIPs/pull/12958),
+32 or 40 zero bytes select the corresponding prefix of that hash. For transaction approval the account
+queries with zeros and the protocol resolves the hash. For installation and ERC-1271 it queries with
+the explicit digest above and rejects a zero digest. See the [mixed-signature vector](https://github.com/soispoke/EIPs/blob/4cebdca7c381465dfe83f761be46786e8c63489c/assets/eip-8141/mixed-signatures.json).
 
 The resolved claims followed by their proofs have these encodings. ECDSA uses recovery ID 0 or 1.
 

@@ -19,9 +19,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     bytes32 private constant MESSAGE_TYPEHASH = keccak256("AccountMessage(bytes32 hash)");
 
     address internal constant FRAME_ENTRY_POINT = address(0xaa);
-    uint256 private constant TXPARAM_SIG_HASH = 0x08;
     uint256 private constant TXPARAM_CURRENT_FRAME_INDEX = 0x0a;
-    uint256 private constant TXPARAM_SIG_HASH_LAST32 = 0x10;
     uint256 private constant FRAMEPARAM_RESOLVED_TARGET = 0x00;
     uint256 private constant FRAMEPARAM_STATUS = 0x05;
     uint256 private constant FRAMEPARAM_ALLOWED_SCOPE = 0x06;
@@ -36,6 +34,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
 
     error NotFrameEntryPoint();
     error FrameInstructionFailed();
+    error ZeroClaimDigest();
     error MissingClaim(uint256 signer, address frameVerifier, bytes32 keyHash);
     error NothingToApprove();
     error UpdateFailed();
@@ -67,7 +66,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
 
     /// @dev The static self-call lets ERC-1271 catch unsupported adapters, duplicate claims and missing proofs.
     function validateMessageClaims(bytes32 hash) external view onlySelf returns (bytes4) {
-        _requireClaims(_signers(), abi.encodePacked(messageHash(hash), bytes8(0)));
+        _requireDigestClaims(messageHash(hash));
         return IERC1271.isValidSignature.selector;
     }
 
@@ -81,19 +80,21 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     function initialize(Signer[] calldata initial) external onlySelf {
         _requireUninitialized();
         require(_isDelegated(), NotPortableAccount());
-        _setFrameSigners(initial, _sigHash());
+        _setFrameSigners(initial);
     }
 
     /// @notice Replace the signer list in a self-call. The same transaction must prove claims under every
     ///         current signer and every proposed signer, even when execution has already been approved.
     function setSigners(Signer[] calldata signers_) external onlySelf {
-        _setFrameSigners(signers_, _requireCurrentClaims());
+        _requireTransactionClaims(_signers());
+        _setFrameSigners(signers_);
     }
 
     /// @notice Rotate and migrate in one SENDER self-call. All current and proposed signers must
     ///         prove claims for the same transaction. The destination must accept the new list.
     function setSignersAndMigrate(Signer[] calldata next, address target, bytes calldata initData) external onlySelf {
-        _setFrameSigners(next, _requireCurrentClaims());
+        _requireTransactionClaims(_signers());
+        _setFrameSigners(next);
         _migrate(target, initData);
     }
 
@@ -116,13 +117,13 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
 
     function _authorizeMigration() internal virtual override onlySelf {
         // A legacy EOA can still originate a self-call. Require the active policy as well.
-        if (_isDelegated()) _requireCurrentClaims();
+        if (_isDelegated()) _requireTransactionClaims(_signers());
     }
 
     /// @notice Approve execution, payment, or both, as requested by the current frame.
     function verifyFrame() external {
         require(msg.sender == FRAME_ENTRY_POINT, NotFrameEntryPoint());
-        _requireCurrentClaims();
+        _requireTransactionClaims(_signers());
         _approveFrame();
     }
 
@@ -183,22 +184,27 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         );
     }
 
-    function _setFrameSigners(Signer[] memory list, bytes memory sigHash) internal {
-        _requireClaims(list, sigHash);
+    function _setFrameSigners(Signer[] memory list) private {
+        _requireTransactionClaims(list);
         _replaceSigners(list);
     }
 
-    function _requireCurrentClaims() internal view returns (bytes memory sigHash) {
-        sigHash = _sigHash();
-        _requireClaims(_signers(), sigHash);
+    /// @dev HASCLAIM resolves 32 or 40 zero bytes to the transaction signing hash of that length.
+    function _requireTransactionClaims(Signer[] memory list) internal view {
+        _requireClaims(list, bytes32(0));
     }
 
-    /// @dev The full message is either a 40-byte transaction hash or a 32-byte application digest with a zero tail.
-    function _requireClaims(Signer[] memory list, bytes memory message) internal view {
+    /// @dev An explicit ERC-1271 or installation digest must never select the transaction hash.
+    function _requireDigestClaims(bytes32 digest) internal view {
+        require(digest != bytes32(0), ZeroClaimDigest());
+        _requireClaims(_signers(), digest);
+    }
+
+    function _requireClaims(Signer[] memory list, bytes32 digest) private view {
         Claim[] memory claims = _checkSigners(list);
         for (uint256 i; i < claims.length; ++i) {
             Claim memory claim = claims[i];
-            require(_hasClaim(claim, message), MissingClaim(i, claim.verifier, keccak256(claim.key)));
+            require(_hasClaim(claim, digest), MissingClaim(i, claim.verifier, keccak256(claim.key)));
         }
     }
 
@@ -210,19 +216,14 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         return uint256(_instruction(abi.encodePacked(uint8(2), param, index)));
     }
 
-    function _sigHash() internal view returns (bytes memory) {
-        // TXPARAM returns overlapping words [0:32] and [8:40] of the transaction signing hash.
-        return abi.encodePacked(_txParam(TXPARAM_SIG_HASH), uint64(_txParam(TXPARAM_SIG_HASH_LAST32)));
-    }
-
-    function _hasClaim(Claim memory claim, bytes memory message) private view returns (bool) {
+    function _hasClaim(Claim memory claim, bytes32 digest) private view returns (bool) {
         // HASCLAIM compares the entire resolved claim, including both length bytes.
         // forge-lint: disable-next-line(unsafe-typecast): _checkKey limits the key to 64 bytes.
         uint8 keyLength = uint8(claim.key.length);
-        bytes memory input =
-            abi.encodePacked(uint8(3), uint256(uint160(claim.verifier)), keyLength, claim.messageLength, claim.key);
-        // forge-lint: disable-next-line(unsafe-typecast): 32-byte schemes deliberately sign the first word only.
-        input = claim.messageLength == 32 ? bytes.concat(input, bytes32(message)) : bytes.concat(input, message);
+        bytes memory input = abi.encodePacked(
+            uint8(3), uint256(uint160(claim.verifier)), keyLength, claim.messageLength, claim.key, digest
+        );
+        if (claim.messageLength == 40) input = bytes.concat(input, bytes8(0));
         return _instruction(input) == bytes32(uint256(1));
     }
 
