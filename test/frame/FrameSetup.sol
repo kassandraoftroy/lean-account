@@ -44,8 +44,8 @@ abstract contract FrameSetup is Setup {
         _proveLeanSphincs(key, 0, sigHash);
     }
 
-    function _missing(uint256 signer, address verifier, bytes32 keyHash) internal pure returns (bytes memory) {
-        return abi.encodeWithSelector(LeanAccountBase.MissingClaim.selector, signer, verifier, keyHash);
+    function _missing(address verifier, bytes32 keyHash) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(LeanAccountBase.MissingClaim.selector, verifier, keyHash);
     }
 
     /// A new frame transaction of `sender`, and its signature hash.

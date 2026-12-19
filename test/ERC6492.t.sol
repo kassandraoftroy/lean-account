@@ -24,6 +24,7 @@ contract ERC6492Checker {
 }
 
 contract ERC6492Test is Setup {
+    using LeanSphincsSigner for LeanSphincsSigner.Key;
     bytes32 constant HASH = keccak256("application message");
 
     function _messageHash(address account, bytes32 hash) private view returns (bytes32) {
@@ -46,20 +47,19 @@ contract ERC6492Test is Setup {
         view
         returns (bytes memory)
     {
-        Core.Signer[] memory list = _hybridSigners(alice, key);
+        Core.Signer memory list = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         uint256 deadline = block.timestamp + 1 days;
         bytes32 digest = factory.deploymentHash(factory.getAddress(list, index), deadline);
-        bytes memory deployment =
-            abi.encodeCall(factory.createWithSig, (list, index, deadline, _hybrid(aliceKey, key, digest)));
+        bytes memory deployment = abi.encodeCall(factory.createWithSig, (list, index, deadline, key.sign(digest, 0)));
         return abi.encodePacked(abi.encode(address(factory), deployment, proof), ERC6492_SUFFIX);
     }
 
-    function test_counterfactualHybridSignatureVerifiesThroughFactoryDeployment() public {
+    function test_counterfactualPqSignatureVerifiesThroughFactoryDeployment() public {
         LeanSphincsSigner.Key memory key = _key("counterfactual");
-        Core.Signer[] memory list = _hybridSigners(alice, key);
+        Core.Signer memory list = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         address predicted = factory.getAddress(list, 0);
         bytes32 digest = _messageHash(predicted, HASH);
-        bytes memory proof = _hybrid(aliceKey, key, digest);
+        bytes memory proof = key.sign(digest, 0);
         bytes memory wrapped = _wrap(key, 0, proof);
         ERC6492Checker checker = new ERC6492Checker();
 
@@ -74,9 +74,9 @@ contract ERC6492Test is Setup {
 
     function test_messageProofCannotAuthorizeDeployment() public {
         LeanSphincsSigner.Key memory key = _key("counterfactual");
-        Core.Signer[] memory list = _hybridSigners(alice, key);
+        Core.Signer memory list = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         address predicted = factory.getAddress(list, 0);
-        bytes memory proof = _hybrid(aliceKey, key, _messageHash(predicted, HASH));
+        bytes memory proof = key.sign(_messageHash(predicted, HASH), 0);
         ERC6492Checker checker = new ERC6492Checker();
 
         bytes memory deployment = abi.encodeCall(factory.createWithSig, (list, 0, block.timestamp + 1 days, proof));
@@ -84,20 +84,14 @@ contract ERC6492Test is Setup {
         vm.expectRevert(UniversalAccountFactory.InvalidAuthorization.selector);
         checker.isValidSig(predicted, HASH, wrapped);
         assertEq(predicted.code.length, 0);
-
-        deployment = abi.encodeCall(factory.create4337, (list, 0));
-        wrapped = abi.encodePacked(abi.encode(address(factory), deployment, proof), ERC6492_SUFFIX);
-        vm.expectRevert(UniversalAccountFactory.NotSenderCreator.selector);
-        checker.isValidSig(predicted, HASH, wrapped);
-        assertEq(predicted.code.length, 0);
     }
 
-    function test_counterfactualHybridSignatureRejectsOtherNonceOrHash() public {
+    function test_counterfactualPqSignatureRejectsOtherNonceOrHash() public {
         LeanSphincsSigner.Key memory key = _key("counterfactual");
-        Core.Signer[] memory list = _hybridSigners(alice, key);
+        Core.Signer memory list = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         address predicted = factory.getAddress(list, 0);
         address elsewhere = factory.getAddress(list, 1);
-        bytes memory proof = _hybrid(aliceKey, key, _messageHash(predicted, HASH));
+        bytes memory proof = key.sign(_messageHash(predicted, HASH), 0);
         ERC6492Checker checker = new ERC6492Checker();
 
         assertEq(elsewhere.code.length, 0);

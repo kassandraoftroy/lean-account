@@ -7,6 +7,7 @@ import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/Messa
 import {FrameClaims, Claim} from "./libraries/FrameClaims.sol";
 import {IPortableImplementation} from "./interfaces/IPortableImplementation.sol";
 import {SIGNER_STORAGE} from "./interfaces/IPortableAccountCore.sol";
+import {AccountKey} from "./libraries/AccountKey.sol";
 import {IVerifier} from "./interfaces/IVerifier.sol";
 import {PortableAccountCore} from "./PortableAccountCore.sol";
 import {FrameCode} from "./libraries/FrameCode.sol";
@@ -29,7 +30,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     error NotFrameEntryPoint();
     error FrameInstructionFailed();
     error ZeroClaimDigest();
-    error MissingClaim(uint256 signer, address frameVerifier, bytes32 keyHash);
+    error MissingClaim(address frameVerifier, bytes32 keyHash);
     error NothingToApprove();
     error UpdateFailed();
 
@@ -38,8 +39,8 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         frameHelper = frameHelper_;
     }
 
-    /// @notice Digest every signer signs for an ERC-1271 application hash at this account.
-    /// @dev The digest binds the account and chain. Validation always uses the current signers.
+    /// @notice Digest the signer signs for an ERC-1271 application hash at this account.
+    /// @dev The digest binds the account and chain. Validation always uses the current signer.
     function messageHash(bytes32 hash) public view returns (bytes32) {
         return _typedDataHash(address(this), keccak256(abi.encode(MESSAGE_TYPEHASH, hash)));
     }
@@ -53,14 +54,16 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
                 return 0xffffffff;
             }
         }
-        return SignerValidation.validate(_signers(), signature, messageHash(hash)) == 0
+        return SignerValidation.verify(signer(), messageHash(hash), signature)
             ? IERC1271.isValidSignature.selector
             : bytes4(0xffffffff);
     }
 
-    /// @dev The static self-call lets ERC-1271 catch unsupported adapters, duplicate claims and missing proofs.
+    /// @dev The static self-call lets ERC-1271 catch unsupported adapters and missing proofs.
     function validateMessageClaims(bytes32 hash) external view onlySelf returns (bytes4) {
-        _requireDigestClaims(messageHash(hash));
+        bytes32 digest = messageHash(hash);
+        require(digest != bytes32(0), ZeroClaimDigest());
+        _requireCurrentClaim(digest);
         return IERC1271.isValidSignature.selector;
     }
 
@@ -70,25 +73,21 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         return MessageHashUtils.toTypedDataHash(domain, message);
     }
 
-    /// @notice In the same atomic batch as EOA delegation, prove each incoming key in a self-call.
-    function initialize(Signer[] calldata initial) external onlySelf {
+    /// @notice In the same atomic batch as EOA delegation, prove the incoming key in a self-call.
+    function initialize(Signer calldata initial) external onlySelf {
         _requireUninitialized();
         require(_isDelegated(), NotPortableAccount());
-        _setFrameSigners(initial);
+        _setFrameSigner(initial);
     }
 
-    /// @notice Replace the signer list in a self-call. The same transaction must prove claims under every
-    ///         current signer and every proposed signer, even when execution has already been approved.
-    function setSigners(Signer[] calldata signers_) external onlySelf {
-        _requireTransactionClaims(_signers());
-        _setFrameSigners(signers_);
+    /// @notice Both keys must prove the same Frame transaction.
+    function setSigner(Signer calldata next) public onlySelf {
+        _requireCurrentClaim(bytes32(0));
+        _setFrameSigner(next);
     }
 
-    /// @notice Rotate and migrate in one SENDER self-call. All current and proposed signers must
-    ///         prove claims for the same transaction. The destination must accept the new list.
-    function setSignersAndMigrate(Signer[] calldata next, address target, bytes calldata initData) external onlySelf {
-        _requireTransactionClaims(_signers());
-        _setFrameSigners(next);
+    function setSignerAndMigrate(Signer calldata next, address target, bytes calldata initData) external {
+        setSigner(next);
         _migrate(target, initData);
     }
 
@@ -103,21 +102,21 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         );
     }
 
-    function checkSigners(Signer[] calldata current) external view returns (bytes32) {
+    function checkSigner(Signer calldata current) external view returns (bytes32) {
         require(address(this) == IMPLEMENTATION, NotPortableAccount());
-        _checkSigners(current);
+        _checkKey(current.verifier, current.key);
         return SIGNER_STORAGE;
     }
 
     function _authorizeMigration() internal virtual override onlySelf {
         // A legacy EOA can still originate a self-call. Require the active policy as well.
-        if (_isDelegated()) _requireTransactionClaims(_signers());
+        if (_isDelegated()) _requireCurrentClaim(bytes32(0));
     }
 
     /// @notice Approve execution, payment, or both, as requested by the current frame.
     function verifyFrame() external {
         require(msg.sender == FRAME_ENTRY_POINT, NotFrameEntryPoint());
-        _requireTransactionClaims(_signers());
+        _requireCurrentClaim(bytes32(0));
         _approveFrame();
     }
 
@@ -137,60 +136,32 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         return FrameClaims.lookup(verifier, key);
     }
 
-    function _setInitialSigners(Signer[] memory list) internal {
-        _checkSigners(list);
-        _replaceSigners(list);
-    }
-
-    /// @dev Resolve each adapter once. The claims checked for uniqueness are the ones we authorize.
-    function _checkSigners(Signer[] memory list) internal view returns (Claim[] memory claims) {
-        require(list.length != 0, NoSigners());
-        claims = new Claim[](list.length);
-        for (uint256 i; i < list.length; ++i) {
-            Signer memory signer = list[i];
-            Claim memory claim = _checkKey(signer.verifier, signer.key);
-            bytes32 keyHash = keccak256(signer.key);
-            bytes32 frameKeyHash = keccak256(claim.key);
-            for (uint256 j; j < i; ++j) {
-                require(
-                    address(signer.verifier) != address(list[j].verifier) || keyHash != keccak256(list[j].key),
-                    DuplicateSigner(signer.verifier, signer.key)
-                );
-                require(
-                    claim.verifier != claims[j].verifier || frameKeyHash != keccak256(claims[j].key),
-                    DuplicateFrameClaim(claim.verifier, frameKeyHash)
-                );
-            }
-            claims[i] = claim;
-        }
-    }
-
     function _checkKey(IVerifier verifier, bytes memory key) internal view virtual returns (Claim memory claim) {
-        return FrameClaims.resolve(verifier, key);
+        claim = FrameClaims.resolve(verifier, key);
+        require(AccountKey.reversible(key, claim.key), InvalidKey(verifier, key));
     }
 
-    function _setFrameSigners(Signer[] memory list) private {
-        _requireTransactionClaims(list);
-        _replaceSigners(list);
+    function _setFrameSigner(Signer calldata next) private {
+        Claim memory claim = _checkKey(next.verifier, next.key);
+        _requireClaim(claim, bytes32(0));
+        _replaceSigner(next, claim);
     }
 
-    /// @dev HASCLAIM resolves 32 or 40 zero bytes to the transaction signing hash of that length.
-    function _requireTransactionClaims(Signer[] memory list) internal view {
-        _requireClaims(list, bytes32(0));
+    /// @dev An adapter must still name exactly the enrolled proof verifier and key.
+    function _requireCurrentClaim(bytes32 digest) private view {
+        Signer memory current = signer();
+        require(address(current.verifier) != address(0), NoSigner());
+        Claim memory claim = _checkKey(current.verifier, current.key);
+        (address verifier, bytes memory key) = AccountKey.read();
+        require(claim.verifier == verifier && keccak256(claim.key) == keccak256(key), AccountKey.InvalidAccountKey());
+        _requireClaim(claim, digest);
     }
 
-    /// @dev An explicit ERC-1271 digest must never select the transaction hash.
-    function _requireDigestClaims(bytes32 digest) internal view {
-        require(digest != bytes32(0), ZeroClaimDigest());
-        _requireClaims(_signers(), digest);
-    }
-
-    function _requireClaims(Signer[] memory list, bytes32 digest) private view {
-        Claim[] memory claims = _checkSigners(list);
-        for (uint256 i; i < claims.length; ++i) {
-            Claim memory claim = claims[i];
-            require(_hasClaim(claim, digest), MissingClaim(i, claim.verifier, keccak256(claim.key)));
-        }
+    function _requireClaim(Claim memory claim, bytes32 digest) private view {
+        require(
+            _instruction(FrameClaims.query(claim, digest)) == bytes32(uint256(1)),
+            MissingClaim(claim.verifier, keccak256(claim.key))
+        );
     }
 
     function _txParam(uint256 param) private view returns (uint256) {
@@ -199,10 +170,6 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
 
     function _frameParam(uint256 index, uint256 param) private view returns (uint256) {
         return uint256(_instruction(abi.encodePacked(uint8(2), param, index)));
-    }
-
-    function _hasClaim(Claim memory claim, bytes32 digest) private view returns (bool) {
-        return _instruction(FrameClaims.query(claim, digest)) == bytes32(uint256(1));
     }
 
     function _approve(uint256 scope) internal virtual {

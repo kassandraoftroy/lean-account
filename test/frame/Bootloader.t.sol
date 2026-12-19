@@ -3,7 +3,8 @@ pragma solidity ^0.8.28;
 
 import {ThirdScheme, AcceptsEverything} from "./Frames.t.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
-import {Bootloader, DEFAULT_ACCOUNT, KEY_SLOT} from "../../src/Bootloader.sol";
+import {Bootloader, DEFAULT_ACCOUNT} from "../../src/Bootloader.sol";
+import {KEY_SLOT} from "../../src/libraries/AccountKey.sol";
 import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
 import {UniversalAccountFactory} from "../../src/UniversalAccountFactory.sol";
 import {IPortableAccountCore as Core, SIGNER_STORAGE} from "../../src/interfaces/IPortableAccountCore.sol";
@@ -40,13 +41,17 @@ contract NativeBootloaderTest is FrameSetup {
         vm.etch(frameHelper, address(new ModeledFrameHelper(model)).code);
     }
 
-    function _single() private view returns (Core.Signer[] memory initial) {
-        initial = new Core.Signer[](1);
-        initial[0] = _signer(ecdsaVerifier, aliceBytes);
+    function _single() private view returns (Core.Signer memory initial) {
+        initial = _signer(ecdsaVerifier, aliceBytes);
     }
 
     function _assertNative(address sender, address verifier, bytes memory key) private view {
         assertEq(model.pendingDelegate(sender), DEFAULT_ACCOUNT);
+        assertEq(vm.load(sender, SIGNER_STORAGE), bytes32(0));
+        _assertKey(sender, verifier, key);
+    }
+
+    function _assertKey(address sender, address verifier, bytes memory key) private view {
         bytes memory row = abi.encodePacked(verifier, uint8(key.length), key, new bytes(96 - 21 - key.length));
         assertEq(
             abi.encodePacked(
@@ -56,12 +61,11 @@ contract NativeBootloaderTest is FrameSetup {
             ),
             row
         );
-        assertEq(vm.load(sender, SIGNER_STORAGE), bytes32(0));
     }
 
-    function test_sameAddressNativeAnd4337OnlyOnePqSignatureEach() public {
+    function test_sameAddressAndKeyStorageOnNativeAnd4337() public {
         LeanSphincsSigner.Key memory key = _key("portable");
-        Core.Signer[] memory initial = _leanSphincsSigners(key.pkSeed, key.pkRoot);
+        Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         address predicted = factory.getAddress(initial, 42);
         vm.deal(predicted, 1 ether);
         uint256 beforeDeployment = vm.snapshotState();
@@ -77,19 +81,19 @@ contract NativeBootloaderTest is FrameSetup {
 
         assertTrue(vm.revertToState(beforeDeployment));
         vm.chainId(block.chainid + 1);
-        PackedUserOperation memory op = _deployOp(initial, 42, _singleCall(recipient, 1, ""));
+        PackedUserOperation memory op = _deployOp(initial, 42, _singleCall(recipient, 1, ""), key);
         assertEq(op.sender, predicted);
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
         assertEq(recipient.balance, 1);
         assertEq(LeanAccountWith4337(payable(predicted)).implementation(), address(implementation));
-        assertEq(vm.load(predicted, KEY_SLOT), bytes32(0));
-        _assertSigners(Core(predicted), initial);
+        _assertKey(predicted, leanSphincsProof, _publicKey(key));
+        _assertSigner(Core(predicted), initial);
     }
 
     function test_nativeStoresResolvedVerifierAndPaddedEcdsaKey() public {
         _modelInstructions();
-        Core.Signer[] memory initial = _single();
+        Core.Signer memory initial = _single();
         address sender = factory.getAddress(initial, 0);
         _proveEcdsa(aliceKey, 0, _begin(sender));
         vm.prank(FRAME_ENTRY_POINT);
@@ -100,9 +104,9 @@ contract NativeBootloaderTest is FrameSetup {
     function test_nativeStoresFull64ByteKeyAcrossThreeSlots() public {
         _modelInstructions();
         address verifier = address(new AcceptsEverything());
-        Core.Signer[] memory initial = _single();
+        Core.Signer memory initial = _single();
         bytes memory key = abi.encode(keccak256("a"), keccak256("b"));
-        initial[0] = _signer(new ThirdScheme(verifier), key);
+        initial = _signer(new ThirdScheme(verifier), key);
         address sender = factory.getAddress(initial, 3);
         _begin(sender);
         model.proofFrame(verifier, key, 0, "");
@@ -111,23 +115,9 @@ contract NativeBootloaderTest is FrameSetup {
         _assertNative(sender, verifier, key);
     }
 
-    function test_nativeNeverDropsASecondSigner() public {
-        _modelInstructions();
-        LeanSphincsSigner.Key memory key = _key("both");
-        Core.Signer[] memory initial = _hybridSigners(alice, key);
-        address sender = factory.getAddress(initial, 0);
-        bytes32 digest = _begin(sender);
-        _proveEcdsa(aliceKey, 0, digest);
-        _proveLeanSphincs(key, 0, digest);
-        vm.prank(FRAME_ENTRY_POINT);
-        vm.expectRevert(Bootloader.SingleNativeKeyRequired.selector);
-        factory.createNative(initial, 0);
-        assertEq(sender.code.length, 0);
-    }
-
     function test_anotherSenderOrAnApplicationClaimCannotAuthorizeNativeCreation() public {
         _modelInstructions();
-        Core.Signer[] memory initial = _single();
+        Core.Signer memory initial = _single();
         address sender = factory.getAddress(initial, 0);
         _proveEcdsa(aliceKey, 0, _begin(factory.getAddress(initial, 1)));
         vm.prank(FRAME_ENTRY_POINT);
@@ -144,7 +134,7 @@ contract NativeBootloaderTest is FrameSetup {
 
     function test_failedDelegationRollsBackKeyAndNeverFallsBackToProxy() public {
         _modelInstructions();
-        Core.Signer[] memory initial = _single();
+        Core.Signer memory initial = _single();
         address sender = factory.getAddress(initial, 0);
         _proveEcdsa(aliceKey, 0, _begin(sender));
         model.setRefuseDelegation(true);
@@ -161,7 +151,7 @@ contract NativeBootloaderTest is FrameSetup {
     function test_missingIndicatorRevertsEvenWhenHelperReportsSuccess() public {
         UniversalAccountFactory real = new UniversalAccountFactory(implementation, frameHelper);
         _modelInstructions();
-        Core.Signer[] memory initial = _single();
+        Core.Signer memory initial = _single();
         address sender = real.getAddress(initial, 0);
         _proveEcdsa(aliceKey, 0, _begin(sender));
         vm.prank(FRAME_ENTRY_POINT);
@@ -171,7 +161,7 @@ contract NativeBootloaderTest is FrameSetup {
     }
 
     function test_noFrameInstructionsCannotDeployEvenFromEntryPointAddress() public {
-        Core.Signer[] memory initial = _single();
+        Core.Signer memory initial = _single();
         address sender = factory.getAddress(initial, 0);
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert();

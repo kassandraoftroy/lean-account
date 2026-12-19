@@ -260,8 +260,8 @@ contract VerifiersTest is Setup {
                 if (c == 0 && (forbidden[i] == 0xf4 || forbidden[i] == 0x5c || forbidden[i] == 0x5d)) continue;
                 assertEq(count[forbidden[i]], 0, string.concat(names[c], ": instruction ", vm.toString(forbidden[i])));
             }
-            // SLOAD, SSTORE: the account's own signers, and nowhere else
-            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the account keeps its signers");
+            // SLOAD, SSTORE: the account's own signer, and nowhere else
+            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the account keeps its signer");
             else assertEq(count[0x54] + count[0x55], 0, string.concat(names[c], ": storage"));
         }
         uint256[256] memory inLeanSphincs = _instructions(address(leanSphincs));
@@ -276,14 +276,14 @@ contract VerifiersTest is Setup {
     /// Persistent account state belongs to the proxy.
     function test_theFactoryReadsAndWritesNoPersistentStorage() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, key);
-        vm.startPrank(address(entryPoint.senderCreator()));
+        IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        uint256 deadline = block.timestamp + 1 hours;
         vm.record();
-        factory.create4337(initial, 0);
-        factory.create4337(initial, 42);
-        factory.create4337(initial, 42);
-        factory.getAddress(initial, 42);
-        vm.stopPrank();
+        for (uint256 i; i < 2; ++i) {
+            address sender = factory.getAddress(initial, i);
+            bytes memory proof = key.sign(factory.deploymentHash(sender, deadline), 0);
+            factory.createWithSig(initial, i, deadline, proof);
+        }
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(factory));
         assertEq(reads.length + writes.length, 0, "CREATE2 factory");
         (reads, writes) = vm.accesses(address(implementation));

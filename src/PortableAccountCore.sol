@@ -3,8 +3,11 @@ pragma solidity ^0.8.28;
 
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
+import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
 import {IPortableAccountCore, SIGNER_STORAGE} from "./interfaces/IPortableAccountCore.sol";
 import {IPortableImplementation} from "./interfaces/IPortableImplementation.sol";
+import {AccountKey} from "./libraries/AccountKey.sol";
+import {Claim} from "./libraries/FrameClaims.sol";
 
 abstract contract PortableAccountCore is IPortableAccountCore {
     address internal immutable IMPLEMENTATION = address(this);
@@ -18,8 +21,12 @@ abstract contract PortableAccountCore is IPortableAccountCore {
         return IMPLEMENTATION;
     }
 
-    function signers() external view returns (Signer[] memory) {
-        return _signers();
+    function signer() public view returns (Signer memory current) {
+        Layout storage layout = _layout();
+        // A key left by a previous delegation cannot initialize this wallet.
+        if (address(layout.adapter) == address(0)) return current;
+        (, bytes memory key) = AccountKey.read();
+        return Signer(layout.adapter, Bytes.slice(key, key.length - layout.keyLength));
     }
 
     /// @inheritdoc IPortableAccountCore
@@ -27,31 +34,30 @@ abstract contract PortableAccountCore is IPortableAccountCore {
         return _layout().updateNonce;
     }
 
-    function _signers() internal view returns (Signer[] storage) {
-        return _layout().signers;
-    }
-
-    function _layout() private pure returns (Layout storage layout) {
+    function _layout() internal pure returns (Layout storage layout) {
         assembly ("memory-safe") {
             layout.slot := SIGNER_STORAGE
         }
     }
 
     function _requireUninitialized() internal view {
-        require(address(this) != IMPLEMENTATION && _signers().length == 0, AlreadyInitialized());
+        require(address(this) != IMPLEMENTATION && address(_layout().adapter) == address(0), AlreadyInitialized());
     }
 
-    function _replaceSigners(Signer[] memory list) internal {
+    /// @dev Store the same claim the caller checked. The ERC-7913 adapter and
+    /// original length let signer() undo any left-padding without a second copy.
+    function _replaceSigner(Signer memory next, Claim memory claim) internal {
         Layout storage layout = _layout();
-        if (layout.signers.length != 0) ++layout.updateNonce;
-        for (uint256 i; i < layout.signers.length; ++i) {
-            Signer storage signer = layout.signers[i];
-            emit SignerRemoved(signer.verifier, signer.key);
+        Signer memory previous = signer();
+        if (address(previous.verifier) != address(0)) {
+            ++layout.updateNonce;
+            emit SignerRemoved(previous.verifier, previous.key);
         }
-        layout.signers = list;
-        for (uint256 i; i < list.length; ++i) {
-            emit SignerAdded(list[i].verifier, list[i].key);
-        }
+        AccountKey.store(claim);
+        layout.adapter = next.verifier;
+        // forge-lint: disable-next-line(unsafe-typecast): a reversible key fits in the 64-byte claim.
+        layout.keyLength = uint8(next.key.length);
+        emit SignerAdded(next.verifier, next.key);
     }
 
     function _authorizeMigration() internal virtual;
@@ -80,10 +86,10 @@ abstract contract PortableAccountCore is IPortableAccountCore {
         }
         require(target.code.length != 0 && prefix != 0xef, InvalidImplementation(target));
 
-        Signer[] memory current = _signers();
-        require(current.length != 0, NoSigners());
-        try IPortableImplementation(target).checkSigners(current) returns (bytes32 slot) {
-            require(slot == SIGNER_STORAGE, InvalidImplementation(target));
+        Signer memory current = signer();
+        require(address(current.verifier) != address(0), NoSigner());
+        try IPortableImplementation(target).checkSigner(current) returns (bytes32 layoutId) {
+            require(layoutId == SIGNER_STORAGE, InvalidImplementation(target));
         } catch {
             revert InvalidImplementation(target);
         }
@@ -91,11 +97,17 @@ abstract contract PortableAccountCore is IPortableAccountCore {
         // Consume the migration before setup can call out. Reject nested updates even if they restore the list.
         uint256 nonce = ++_layout().updateNonce;
         if (initData.length != 0) {
+            bytes32 beforeSetup = _policyHash();
             Address.functionDelegateCall(target, initData);
-            require(keccak256(abi.encode(current)) == keccak256(abi.encode(_signers())), SignersChanged());
+            require(beforeSetup == _policyHash(), SignerChanged());
             require(updateNonce() == nonce, UpdateNonceChanged());
         }
         emit Migrated(target);
+    }
+
+    function _policyHash() private view returns (bytes32) {
+        (address verifier, bytes memory key) = AccountKey.read();
+        return keccak256(abi.encode(_layout().adapter, _layout().keyLength, verifier, key));
     }
 
     receive() external payable virtual {}
