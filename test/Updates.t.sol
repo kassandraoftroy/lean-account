@@ -5,13 +5,12 @@ import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
 import {IPortableImplementation} from "../src/interfaces/IPortableImplementation.sol";
-import {LeanAccount} from "../src/LeanAccount.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
 
-contract NestedMigration is LeanAccount {
-    constructor(address helper) LeanAccount(new Signer[](0), helper) {}
+contract NestedMigration is LeanAccountWith4337 {
+    constructor(IEntryPoint entryPoint_, address helper) LeanAccountWith4337(entryPoint_, helper) {}
 
     function setup(address other) external {
         require(updateNonce() == 2);
@@ -25,16 +24,8 @@ contract UpdatesTest is Setup {
 
     function test_rotationAndMigrationUseOneUpdateNonceAcrossImplementations() public {
         LeanSphincsSigner.Key memory key = _key("boot");
-        IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, key);
-        address proxy = factory.getAddress(initial, 0);
-        uint256 deadline = block.timestamp + 1 days;
-        bytes32 digest = initialImplementation.migrationHash(proxy, address(implementation), "", deadline);
-        factory.createAndMigrateWithSig(
-            initial, 0, address(implementation), "", deadline, _hybrid(aliceKey, key, digest)
-        );
-        LeanAccountWith4337 account = LeanAccountWith4337(payable(proxy));
-        vm.deal(proxy, 1 ether);
-        assertEq(account.updateNonce(), 1);
+        LeanAccountWith4337 account = _aliceAccount(key);
+        assertEq(account.updateNonce(), 0);
 
         IPortableAccountCore.Signer[] memory next = _leanSphincsSigners(key.pkSeed, key.pkRoot);
         bytes[] memory proofs = new bytes[](1);
@@ -42,14 +33,14 @@ contract UpdatesTest is Setup {
         PackedUserOperation memory op = _selfOp(account, abi.encodeCall(account.setSigners4337, (next, proofs)));
         op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
         _handle(op);
-        assertEq(account.updateNonce(), 2);
+        assertEq(account.updateNonce(), 1);
 
-        LeanAccount target = new LeanAccount(new IPortableAccountCore.Signer[](0), frameHelper);
-        op = _op(proxy, "", abi.encodeCall(IPortableAccountCore.migrate, (address(target), "")));
+        LeanAccountWith4337 target = new LeanAccountWith4337(entryPoint, frameHelper);
+        op = _op(address(account), "", abi.encodeCall(IPortableAccountCore.migrate, (address(target), "")));
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
         assertEq(account.implementation(), address(target));
-        assertEq(account.updateNonce(), 3);
+        assertEq(account.updateNonce(), 2);
         _assertSigners(account, next);
     }
 
@@ -97,7 +88,7 @@ contract UpdatesTest is Setup {
         account.proveSigners4337(next, proofs);
         assertEq(account.updateNonce(), 0);
 
-        NestedMigration target = new NestedMigration(frameHelper);
+        NestedMigration target = new NestedMigration(entryPoint, frameHelper);
         bytes memory setup = abi.encodeCall(target.setup, (address(implementation)));
         bytes[] memory staged = new bytes[](0);
         bytes memory action = abi.encodeCall(account.setSignersAndMigrate4337, (next, staged, address(target), setup));

@@ -2,15 +2,12 @@
 pragma solidity ^0.8.28;
 
 import {console} from "forge-std/console.sol";
-import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {DefaultVerifiers} from "../src/libraries/DefaultVerifiers.sol";
 import {EcdsaVerifier} from "../src/verifiers/EcdsaVerifier.sol";
 import {LeanSphincsVerifier} from "../src/verifiers/LeanSphincsVerifier.sol";
-import {FrameDeployment} from "./DeployFrames.s.sol";
+import {FrameDeployment, ENTRY_POINT_V09} from "./DeployFrames.s.sol";
 
-address constant ENTRY_POINT_V09 = 0x433709009B8330FDa32311DF1C2AFA402eD8D009;
-
-/// Deploys the default verifiers, UniversalAccountFactory and its LeanAccount.
+/// Deploys the default verifiers, UniversalAccountFactory and the Frame helper.
 /// Also deploys LeanAccountWith4337 when EntryPoint v0.9 is present.
 /// Reruns reuse existing deployments. No Frame instructions are needed.
 ///
@@ -31,15 +28,13 @@ contract Deploy is FrameDeployment {
         DefaultVerifiers.checkCode();
     }
 
-    function run() external returns (address factory, address account, address accountWith4337) {
+    function run() external returns (address factory, address frameHelper, address accountWith4337) {
         deployVerifiers();
-        address frameHelper;
-        (factory, account, frameHelper) = _deployFrames();
+        bytes memory walletCreation;
+        (factory, frameHelper, walletCreation) = _deployFrames();
         if (ENTRY_POINT_V09.code.length != 0) {
             vm.startBroadcast();
-            accountWith4337 = _create2(
-                abi.encodePacked(type(LeanAccountWith4337).creationCode, abi.encode(ENTRY_POINT_V09, frameHelper))
-            );
+            accountWith4337 = _create2(walletCreation);
             vm.stopBroadcast();
         }
 

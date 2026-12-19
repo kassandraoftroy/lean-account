@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""Install a wallet by signed relay, then use it through ERC-4337.
+"""Deploy and use a wallet through ERC-4337.
 
-    1. the funder relays a signed migration from LeanAccount to LeanAccountWith4337
-    2. the account makes a payment with both signatures
-    3. both current signers authorize rotation to leanSphincs alone during validation
-    4. a payment with the leanSphincs signature alone
+    1. both signers authorize deployment and the first payment in one UserOperation
+    2. both current signers authorize rotation to leanSPHINCS alone during validation
+    3. the account makes a payment with the leanSPHINCS signature alone
 
-After setup, each user operation goes to BUNDLER_URL if set. Otherwise, or if the bundler refuses it,
+Each user operation goes to BUNDLER_URL if set. Otherwise, or if the bundler refuses it,
 a throwaway key sends a transaction to EntryPoint.handleOps. This works even when the funder's key has
-an EIP-7702 delegation. The leanSphincs signatures use the upstream reference signer in
+an EIP-7702 delegation. The leanSPHINCS signatures use the upstream reference signer in
 lib/lean-sphincs/evm/sphincs.py (key generation can take several minutes).
 
     RPC_URL                    the chain
-    PRIVATE_KEY                a test key that pays for setup and funds the account and fallback handleOps sender
+    PRIVATE_KEY                a test key that funds the account and fallback handleOps sender and stages rotation
     UNIVERSAL_ACCOUNT_FACTORY  the UniversalAccountFactory address from Deploy.s.sol
-    IMPLEMENTATION             the LeanAccountWith4337 migration target
     DEPLOYMENT_NONCE           optional uint256 account index for these keys (defaults to 0)
-    BUNDLER_URL                optional ERC-4337 bundler for the installed wallet's EntryPoint
+    BUNDLER_URL                optional ERC-4337 bundler for the wallet's EntryPoint
     E2E_STATE                  optional file of keys, reusable across account indices
     RECIPIENT                  optional payment recipient (defaults to the address of PRIVATE_KEY)
 
@@ -40,7 +38,6 @@ STATE = os.environ.get("E2E_STATE") or os.path.join(HERE, ".e2e.json")
 RPC = os.environ.get("RPC_URL") or sys.exit("RPC_URL is not set")
 FUNDER_KEY = os.environ.get("PRIVATE_KEY") or sys.exit("PRIVATE_KEY is not set")
 FACTORY = os.environ.get("UNIVERSAL_ACCOUNT_FACTORY") or sys.exit("UNIVERSAL_ACCOUNT_FACTORY is not set")
-IMPLEMENTATION = os.environ.get("IMPLEMENTATION") or sys.exit("IMPLEMENTATION is not set")
 DEPLOYMENT_NONCE = os.environ.get("DEPLOYMENT_NONCE", "0")
 BUNDLER = os.environ.get("BUNDLER_URL")
 # Deploy.s.sol checks these addresses and their code against DefaultVerifiers.sol.
@@ -76,8 +73,10 @@ def word(high, low):
 
 class Account:
     def __init__(self):
-        self.initial_implementation = call(FACTORY, "initialImplementation()(address)")
-        self.entry_point = call(IMPLEMENTATION, "entryPoint()(address)")
+        self.implementation = call(FACTORY, "implementation4337()(address)")
+        self.entry_point = call(self.implementation, "entryPoint()(address)")
+        if call(self.implementation, "supportsExecutionMode(bytes32)(bool)", BATCH_MODE) != "true":
+            sys.exit("the wallet does not support ERC-7821 batches without opData")
         if os.path.exists(STATE):
             state = json.load(open(STATE))
         else:
@@ -91,60 +90,49 @@ class Account:
         self.relay_key = state["relayKey"]
         self.relay = cast("wallet", "address", "--private-key", self.relay_key)
         self.owner = cast("wallet", "address", "--private-key", self.owner_key)
-        print("generating the leanSphincs key (standard profile)...", flush=True)
+        print("generating the leanSPHINCS key (standard profile)...", flush=True)
         self.pk, self.sk = sphincs.keygen(bytes.fromhex(state["seed"][2:]), sphincs.STANDARD)
         self.initial = "[(%s,%s),(%s,0x%s)]" % (ECDSA, self.owner, LEAN_SPHINCS, self.pk.hex())
         self.address = call(FACTORY, "getAddress((address,bytes)[],uint256)(address)", self.initial, DEPLOYMENT_NONCE)
 
-    def implementation(self):
-        if cast("code", self.address, "--rpc-url", RPC) == "0x":
-            return None
-        return call(self.address, "implementation()(address)").lower()
-
     def signer_count(self):
         return len(json.loads(call(self.address, "signers()((address,bytes)[])", "--json"))[0])
 
-    def activate(self, current):
-        if current is not None and int(call(self.address, "updateNonce()(uint256)").split()[0]) != 0:
-            sys.exit("signed installation closed after a rotation or migration, use the active wallet to migrate")
-        print("1. authorizing installation with both signers...", flush=True)
-        deadline = str(int(cast("block", "latest", "-f", "timestamp", "--rpc-url", RPC)) + 3600)
-        setup = (IMPLEMENTATION, "0x", deadline)
-        digest = call(self.initial_implementation, "migrationHash(address,address,bytes,uint256)(bytes32)",
-                      self.address, *setup)
-        signatures = self.signatures(digest, both=True)
-        if current is None:
-            args = (FACTORY, "createAndMigrateWithSig((address,bytes)[],uint256,address,bytes,uint256,bytes)",
-                    self.initial, DEPLOYMENT_NONCE)
-        else:
-            # A proxy can be deployed from the signer commitment before the keys are published.
-            if self.signer_count() == 0:
-                cast("send", self.address, "initializeProxy((address,bytes)[],uint256)", self.initial, DEPLOYMENT_NONCE,
-                     "--private-key", FUNDER_KEY, "--rpc-url", RPC)
-            args = (self.address, "migrateSigned(address,bytes,uint256,bytes)")
-        receipt = json.loads(cast("send", *args, *setup, signatures, "--private-key", FUNDER_KEY,
-                                  "--rpc-url", RPC, "--json"))
-        if int(receipt["status"], 16) != 1 or self.implementation() != IMPLEMENTATION.lower() or self.signer_count() != 2:
-            sys.exit("wallet installation failed")
-        print("  wallet installed by relay transaction %s" % receipt["transactionHash"])
+    def deployed(self):
+        code = cast("code", self.address, "--rpc-url", RPC)
+        if code == "0x":
+            return False
+        if code.startswith("0xef01"):
+            sys.exit("the account already has a delegation")
+        if call(self.address, "implementation()(address)").lower() != self.implementation.lower():
+            sys.exit("this address is already in use by a different account")
+        return True
 
-    def operation(self, call_data, verification_gas, call_gas, max_fee, priority_fee, both, update=b""):
+    def operation(self, call_data, verification_gas, call_gas, max_fee, priority_fee, both, update=b"", deploy=False):
         """A signed user operation at the account's next nonce, as the tuple `cast` takes and as a bundler takes it."""
         nonce = int(call(self.entry_point, "getNonce(address,uint192)(uint256)", self.address, "0").split()[0])
         fields = dict(sender=self.address, nonce=hex(nonce), callData=call_data, callGasLimit=hex(call_gas),
                       verificationGasLimit=hex(verification_gas), preVerificationGas=hex(PRE_VERIFICATION_GAS),
                       maxFeePerGas=hex(max_fee), maxPriorityFeePerGas=hex(priority_fee))
+        # The EntryPoint hashes factory || factoryData. The bundler expects those two fields separately.
+        init_code = "0x"
+        if deploy:
+            fields["factory"] = FACTORY
+            fields["factoryData"] = cast("calldata", "create4337((address,bytes)[],uint256)",
+                                         self.initial, DEPLOYMENT_NONCE)
+            init_code = FACTORY + fields["factoryData"][2:]
 
         def packed(signature):
-            return "(%s,%d,0x,%s,%s,%d,%s,0x,%s)" % (self.address, nonce, call_data,
-                                                     word(verification_gas, call_gas), PRE_VERIFICATION_GAS,
-                                                     word(priority_fee, max_fee), signature)
+            return "(%s,%d,%s,%s,%s,%d,%s,0x,%s)" % (self.address, nonce, init_code, call_data,
+                                                      word(verification_gas, call_gas), PRE_VERIFICATION_GAS,
+                                                      word(priority_fee, max_fee), signature)
 
         user_op_hash = call(self.entry_point, "getUserOpHash(%s)(bytes32)" % OP, packed("0x"))
         digest, prefix = user_op_hash, b""
         if update:
             epoch = call(self.address, "updateNonce()(uint256)").split()[0]
-            digest = call(IMPLEMENTATION, "validationUpdateHash(address,uint256,(address,bytes)[],bytes32,bytes)(bytes32)",
+            digest = call(self.implementation,
+                          "validationUpdateHash(address,uint256,(address,bytes)[],bytes32,bytes)(bytes32)",
                           self.address, epoch, self.initial, user_op_hash, "0x" + update.hex())
             prefix = b"BL01" + len(update).to_bytes(4, "big") + update
         fields["signature"] = self.signatures(digest, both, prefix)
@@ -174,13 +162,13 @@ PRE_VERIFICATION_GAS = 450_000
 UPDATE_CALL_GAS = 30_000
 
 
-def send(account, what, call_data, verification_gas, call_gas, both, update=b""):
+def send(account, what, call_data, verification_gas, call_gas, both, update=b"", deploy=False):
     base_fee = int(cast("basefee", "--rpc-url", RPC))
     priority_fee = GWEI // 10
     max_fee = 2 * base_fee + priority_fee
-    print("\n%s\n  signing (%s)..." % (what, "ECDSA and leanSphincs" if both else "leanSphincs alone"), flush=True)
+    print("\n%s\n  signing (%s)..." % (what, "ECDSA and leanSPHINCS" if both else "leanSPHINCS alone"), flush=True)
     user_op_hash, packed, fields = account.operation(call_data, verification_gas, call_gas, max_fee, priority_fee,
-                                                     both, update)
+                                                     both, update, deploy)
     print("  userOpHash %s, signature %d bytes" % (user_op_hash, len(fields["signature"]) // 2 - 1))
     relay = account.relay
     # a call of handleOps first: it reverts with the EntryPoint's reason if the operation is not valid
@@ -227,19 +215,13 @@ def send(account, what, call_data, verification_gas, call_gas, both, update=b"")
 def main():
     if sphincs.CONTEXT != b"leanSPHINCS:160-v1":
         sys.exit("unexpected leanSPHINCS profile, run git submodule update --init lib/lean-sphincs")
-    if call(IMPLEMENTATION, "supportsExecutionMode(bytes32)(bool)", BATCH_MODE) != "true":
-        sys.exit("the wallet does not support ERC-7821 batches without opData")
     account = Account()
     funder = cast("wallet", "address", "--private-key", FUNDER_KEY)
-    print("account %s at index %s (ECDSA key %s, leanSphincs key 0x%s)" %
+    print("account %s at index %s (ECDSA key %s, leanSPHINCS key 0x%s)" %
           (account.address, DEPLOYMENT_NONCE, account.owner, account.pk.hex()))
     print("EntryPoint %s, bundler: %s" % (account.entry_point, "yes" if BUNDLER else "no"))
 
-    current = account.implementation()
-    if current not in (None, account.initial_implementation.lower(), IMPLEMENTATION.lower()):
-        sys.exit("unexpected implementation %s" % current)
-    if current != IMPLEMENTATION.lower():
-        account.activate(current)
+    deploy = not account.deployed()
 
     balance = int(cast("balance", account.address, "--rpc-url", RPC))
     if balance < 2 * 10**15:
@@ -249,8 +231,11 @@ def main():
     recipient = os.environ.get("RECIPIENT") or funder
     calls = cast("abi-encode", "batch((address,uint256,bytes)[])", "[(%s,100000000000000,0x)]" % recipient)
     pay = cast("calldata", "execute(bytes32,bytes)", BATCH_MODE, calls)
-    if account.signer_count() == 2:
-        send(account, "2. a payment of 0.0001 ether, with both signatures", pay, 400_000, 150_000, True)
+    if deploy or account.signer_count() == 2:
+        action = "deployment and first payment" if deploy else "payment from the deployed account"
+        send(account, "1. " + action, pay, 499_999 if deploy else 400_000, 150_000, True, deploy=deploy)
+        if not account.deployed() or account.signer_count() != 2:
+            sys.exit("unexpected wallet state after first payment")
         signers = "[(%s,0x%s)]" % (LEAN_SPHINCS, account.pk.hex())
         digest = call(account.address, "setSignersHash((address,bytes)[])(bytes32)", signers)
         proof = account.lean_signature(digest)
@@ -259,10 +244,10 @@ def main():
              "[0x%s]" % proof.hex(), "--private-key", FUNDER_KEY, "--rpc-url", RPC)
         # A zero migration target keeps the current implementation. Empty proofs use the staged proof.
         rotate = cast("abi-encode", "rotate((address,bytes)[],bytes[])", signers, "[]")
-        send(account, "3. the account removes its ECDSA signer", "0x", 499_999, UPDATE_CALL_GAS, True,
+        send(account, "2. the account removes its ECDSA signer", "0x", 499_999, UPDATE_CALL_GAS, True,
              update=bytes(20) + bytes.fromhex(rotate[2:]))
         assert account.signer_count() == 1
-    send(account, "4. a payment of 0.0001 ether with the leanSphincs signature alone", pay, 400_000, 150_000, False)
+    send(account, "3. a payment of 0.0001 ether with the leanSPHINCS signature alone", pay, 400_000, 150_000, False)
     print("\nthe signers of the account now: %s" % call(account.address, "signers()((address,bytes)[])"))
 
 

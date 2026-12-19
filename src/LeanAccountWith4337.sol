@@ -7,6 +7,7 @@ import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOper
 import {ERC7821} from "@openzeppelin/contracts/account/extensions/draft-ERC7821.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {LowLevelCall} from "@openzeppelin/contracts/utils/LowLevelCall.sol";
+import {Claim} from "./libraries/FrameClaims.sol";
 import {TransientSlot} from "@openzeppelin/contracts/utils/TransientSlot.sol";
 import {IExecution4337} from "./interfaces/IExecution4337.sol";
 import {IVerifier} from "./interfaces/IVerifier.sol";
@@ -38,7 +39,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
     bytes32 private constant SIGNER_PROOFS_SLOT = 0xf26fd53e346e694f41e619ed16958c68358c9274890e9adcecad906f76beb100;
 
     IEntryPoint private immutable ENTRY_POINT;
-    address private immutable SENDER_CREATOR;
+    address public immutable senderCreator;
 
     error NotFromEntryPoint(address msgSender, address entity, address entryPoint);
     error NotInitializer();
@@ -51,7 +52,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
     constructor(IEntryPoint entryPoint_, address frameHelper_) LeanAccountBase(frameHelper_) {
         ENTRY_POINT = entryPoint_;
         // Avoid a call back into the EntryPoint during validation (ERC-7562).
-        SENDER_CREATOR = address(entryPoint_.senderCreator());
+        senderCreator = address(entryPoint_.senderCreator());
     }
 
     /// @notice Initialize an ERC-1967 proxy at creation, or a delegated EOA in a call to itself.
@@ -71,7 +72,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
     ///         The EOA separately signs the initial policy. The incoming signers authorize the UserOperation.
     function initializeSponsored4337(Signer[] calldata signers_, bytes calldata authorization) external {
         _requireUninitialized();
-        require(msg.sender == SENDER_CREATOR, NotInitializer());
+        require(msg.sender == senderCreator, NotInitializer());
         require(address(this).codehash == keccak256(abi.encodePacked(hex"ef0100", IMPLEMENTATION)), NotInitializer());
         (address recovered, ECDSA.RecoverError err,) =
             ECDSA.tryRecoverCalldata(sponsoredSetupHash(address(this), signers_), authorization);

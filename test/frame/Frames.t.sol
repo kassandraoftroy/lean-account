@@ -11,7 +11,7 @@ import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
 import {IFrameVerifier} from "../../src/interfaces/IFrameVerifier.sol";
-import {FrameModel} from "./FrameModel.sol";
+import {FrameModel, ModeledFrameHelper} from "./FrameModel.sol";
 import {FrameSetup} from "./FrameSetup.sol";
 
 /// A scheme whose verifier knows nothing of frame transactions.
@@ -77,9 +77,9 @@ contract FramesTest is FrameSetup {
         _verifyReverts(address(account), flags, err);
     }
 
-    // ------------------------------------------------------------------ the default account
+    // ------------------------------------------------------------------ the hybrid account
 
-    /// A frame transaction of a default account: two PROOF frames, the VERIFY frame, a payment.
+    /// A frame transaction of a hybrid account: two PROOF frames, the VERIFY frame, a payment.
     function test_frameTransaction() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         LeanAccountWith4337 account = _frameAccount(_hybridSigners(alice, key));
@@ -380,49 +380,26 @@ contract FramesTest is FrameSetup {
 
     // ------------------------------------------------------------------ from an account of today
 
-    /// A signed installation needs no Frame opcode. A separate UserOperation and a subsequent
-    /// Frame transaction both use the same address, implementation and signer list.
-    function test_relayedInstallationWorksBeforeAndAfterFrames() public {
-        LeanSphincsSigner.Key memory key = _key("before Frames");
-        IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, key);
-        address sender = factory.getAddress(initial, 0);
-        uint256 deadline = block.timestamp + 1 hours;
-        bytes32 hash = initialImplementation.migrationHash(sender, address(frameCode), "", deadline);
-        factory.createAndMigrateWithSig(initial, 0, address(frameCode), "", deadline, _hybrid(aliceKey, key, hash));
-        LeanAccountWith4337 account = LeanAccountWith4337(payable(sender));
-        assertEq(account.implementation(), address(frameCode));
-        _assertSigners(account, initial);
-
-        vm.deal(sender, 1 ether);
-        PackedUserOperation memory op = _pay(account, 1 wei);
-        op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
-        _handle(op);
-        assertEq(recipient.balance, 1 wei);
-
-        bytes32 digest = _begin(sender);
-        _proveEcdsa(aliceKey, 0, digest);
-        _proveLeanSphincs(key, 0, digest);
-        _verify(sender, APPROVE_EXECUTION_AND_PAYMENT);
-        assertTrue(_senderFrame(recipient, 1 wei, ""));
-        assertEq(recipient.balance, 2 wei);
-        assertEq(account.implementation(), address(frameCode));
-    }
-
-    /// A PQ-only account can use UserOperations before Frames and later alternate between the two transports.
+    /// One signature authorizes deployment and a payment. Once Frames becomes available, this very
+    /// proxy can use either transport with the same signer list and without an implementation change.
     function test_pqAccountUsesFramesWithoutMigrationAndKeeps4337() public {
-        LeanSphincsSigner.Key memory key = _key("alice");
-        IPortableAccountCore.Signer[] memory signers = _leanSphincsSigners(key.pkSeed, key.pkRoot);
-        LeanAccountWith4337 account = _frameAccount(signers);
-        address originalImplementation = account.implementation();
+        LeanSphincsSigner.Key memory key = _key("before Frames");
+        IPortableAccountCore.Signer[] memory initial = _leanSphincsSigners(key.pkSeed, key.pkRoot);
+        address sender = factory.getAddress(initial, 0);
+        LeanAccountWith4337 account = LeanAccountWith4337(payable(sender));
+        vm.deal(sender, 10 ether);
+        assertEq(sender.code.length, 0);
 
-        PackedUserOperation memory op = _pay(account, 1 ether);
+        PackedUserOperation memory op = _deployOp(initial, 0, _singleCall(recipient, 1 ether, ""));
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
         assertEq(recipient.balance, 1 ether);
+        assertEq(account.implementation(), address(implementation));
+        _assertSigners(account, initial);
 
-        bytes32 sigHash = _begin(address(account));
-        _proveLeanSphincs(key, 0, sigHash);
-        _verify(account, APPROVE_EXECUTION_AND_PAYMENT);
+        vm.etch(frameHelper, address(new ModeledFrameHelper(model)).code);
+        _proveLeanSphincs(key, 0, _begin(sender));
+        _verify(sender, APPROVE_EXECUTION_AND_PAYMENT);
         assertTrue(_senderFrame(recipient, 1 ether, ""));
         assertEq(recipient.balance, 2 ether);
 
@@ -430,8 +407,8 @@ contract FramesTest is FrameSetup {
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
         assertEq(recipient.balance, 3 ether);
-        assertEq(account.implementation(), originalImplementation);
-        _assertSigners(account, signers);
+        assertEq(account.implementation(), address(implementation));
+        _assertSigners(account, initial);
     }
 
     function test_4337RotationChangesTheSignerRequiredByFrames() public {
@@ -484,7 +461,7 @@ contract FramesTest is FrameSetup {
 
     // ------------------------------------------------------------------ the claims of the schemes
 
-    /// What stands for a signature of each scheme in a frame transaction: for the two of a default account, what
+    /// What stands for a signature of each scheme in a frame transaction: for the two of a hybrid account, what
     /// the code was deployed with; for another, what its verifier says, if it says anything.
     function test_frameClaim() public {
         bytes memory publicKey = abi.encodePacked(bytes20(keccak256("seed")), bytes20(keccak256("root")));
@@ -519,7 +496,7 @@ contract FramesTest is FrameSetup {
         for (uint256 i; i < widths.length; ++i) {
             vm.mockCall(address(ecdsaVerifier), query, abi.encode(SECP256K1_VERIFIER, widths[i], abi.encode(alice)));
             vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.InvalidKey.selector, ecdsaVerifier, aliceBytes));
-            initialImplementation.checkSigners(list);
+            implementation.checkSigners(list);
         }
     }
 
@@ -532,7 +509,7 @@ contract FramesTest is FrameSetup {
         for (uint256 i; i < invalid.length; ++i) {
             list[0] = _signer(third, invalid[i]);
             vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.InvalidKey.selector, third, invalid[i]));
-            initialImplementation.checkSigners(list);
+            implementation.checkSigners(list);
         }
 
         // Keys with equal first words must still be distinguished by their last byte.
@@ -606,17 +583,6 @@ contract FramesTest is FrameSetup {
         assertEq(_validate(account, userOpHash, _hybrid(aliceKey, key, userOpHash)), SIG_VALIDATION_SUCCESS);
     }
 
-    function test_withoutFrameTransactions_claimInstallationRollsBack() public {
-        IPortableAccountCore.Signer[] memory initial = new IPortableAccountCore.Signer[](1);
-        initial[0] = _signer(ecdsaVerifier, aliceBytes);
-        address predicted = factory.getAddress(initial, 0);
-        vm.expectRevert(LeanAccountBase.FrameInstructionFailed.selector);
-        factory.createAndMigrateWithClaim{gas: 1_000_000}(
-            initial, 0, address(implementation), "", block.timestamp + 1 days
-        );
-        assertEq(predicted.code.length, 0);
-    }
-
     /// The shared helper is the exact code compiled by script/yul.py.
     function test_theAccountUsesTheSharedHelper() public {
         address helper = implementation.frameHelper();
@@ -628,6 +594,8 @@ contract FramesTest is FrameSetup {
     }
 
     function test_theAccountRejectsAnUnrecognizedHelper() public {
+        vm.expectRevert(LeanAccountBase.FrameInstructionFailed.selector);
+        new LeanAccountWith4337(entryPoint, recipient);
         address otherHelper = address(new AcceptsEverything());
         vm.expectRevert(LeanAccountBase.FrameInstructionFailed.selector);
         new LeanAccountWith4337(entryPoint, otherHelper);

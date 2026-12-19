@@ -12,7 +12,6 @@ import {Deploy, ENTRY_POINT_V09} from "../../script/Deploy.s.sol";
 import {IVerifier} from "../../src/interfaces/IVerifier.sol";
 import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
-import {LeanAccount} from "../../src/LeanAccount.sol";
 import {UniversalAccountFactory} from "../../src/UniversalAccountFactory.sol";
 import {DefaultVerifiers} from "../../src/libraries/DefaultVerifiers.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
@@ -50,14 +49,13 @@ abstract contract Setup is Test {
 
     EntryPoint entryPoint;
     ILeanSphincs leanSphincs;
-    /// yul/LeanSphincsProof.eas: leanSphincs as the verifier of a PROOF frame.
+    /// yul/LeanSphincsProof.yul: leanSphincs as the verifier of a PROOF frame.
     address leanSphincsProof;
     address internal frameHelper;
     IVerifier leanSphincsVerifier;
     IVerifier ecdsaVerifier;
     LeanAccountWith4337 implementation;
     UniversalAccountFactory factory;
-    LeanAccount initialImplementation;
     Counter counter;
 
     address bundler = makeAddr("bundler");
@@ -71,8 +69,6 @@ abstract contract Setup is Test {
     function setUp() public virtual {
         new Deploy().deployVerifiers();
         frameHelper = _deploy(FrameCode.FRAME_HELPER);
-        factory = new UniversalAccountFactory(frameHelper);
-        initialImplementation = factory.initialImplementation();
         vm.setNonce(ENTRY_POINT_V09, 1);
         deployCodeTo("EntryPoint.sol:EntryPoint", ENTRY_POINT_V09);
         entryPoint = EntryPoint(payable(ENTRY_POINT_V09));
@@ -82,6 +78,7 @@ abstract contract Setup is Test {
         leanSphincsVerifier = DefaultVerifiers.LEAN_SPHINCS;
         leanSphincs = LeanSphincsVerifier(address(leanSphincsVerifier)).leanSphincs();
         implementation = new LeanAccountWith4337(entryPoint, frameHelper);
+        factory = new UniversalAccountFactory(implementation, frameHelper);
         counter = new Counter();
         (alice, aliceKey) = makeAddrAndKey("alice");
     }
@@ -189,6 +186,17 @@ abstract contract Setup is Test {
     }
 
     // ------------------------------------------------------------------ user operations
+
+    function _deployOp(IPortableAccountCore.Signer[] memory initial, uint256 index, bytes memory callData)
+        internal
+        view
+        returns (PackedUserOperation memory op)
+    {
+        bytes memory initCode = abi.encodePacked(address(factory), abi.encodeCall(factory.create4337, (initial, index)));
+        op = _op(factory.getAddress(initial, index), initCode, callData);
+        op.accountGasLimits = bytes32((uint256(499_999) << 128) | 150_000);
+        op.preVerificationGas = 450_000;
+    }
 
     /// A user operation of `sender` at its next nonce, not signed.
     function _op(address sender, bytes memory initCode, bytes memory callData)

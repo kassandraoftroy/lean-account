@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 import {TokenCallbackHandler} from "account-abstraction/accounts/callback/TokenCallbackHandler.sol";
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
-import {IFrameVerifier} from "./interfaces/IFrameVerifier.sol";
+import {FrameClaims, Claim} from "./libraries/FrameClaims.sol";
 import {IPortableImplementation} from "./interfaces/IPortableImplementation.sol";
 import {SIGNER_STORAGE} from "./interfaces/IPortableAccountCore.sol";
 import {IVerifier} from "./interfaces/IVerifier.sol";
@@ -12,7 +12,7 @@ import {PortableAccountCore} from "./PortableAccountCore.sol";
 import {FrameCode} from "./libraries/FrameCode.sol";
 import {SignerValidation} from "./libraries/SignerValidation.sol";
 
-/// Shared Frames and message validation, signer rotation, delegated EOA setup and migration.
+/// Frames and message validation, signer rotation, delegated EOA setup and migration.
 abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementation, IERC1271, TokenCallbackHandler {
     bytes32 internal constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
@@ -23,12 +23,6 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     uint256 private constant FRAMEPARAM_RESOLVED_TARGET = 0x00;
     uint256 private constant FRAMEPARAM_STATUS = 0x05;
     uint256 private constant FRAMEPARAM_ALLOWED_SCOPE = 0x06;
-
-    struct Claim {
-        address verifier;
-        uint8 messageLength;
-        bytes key;
-    }
 
     address public immutable frameHelper;
 
@@ -140,9 +134,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         view
         returns (address frameVerifier, uint8 messageLength, bytes memory frameKey)
     {
-        (bool ok, bytes memory answer) = address(verifier).staticcall(abi.encodeCall(IFrameVerifier.frameClaim, (key)));
-        // A 32–64 byte key takes one or two data words after the three fields and key length.
-        if (ok && (answer.length == 160 || answer.length == 192)) return abi.decode(answer, (address, uint8, bytes));
+        return FrameClaims.lookup(verifier, key);
     }
 
     function _setInitialSigners(Signer[] memory list) internal {
@@ -174,14 +166,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     }
 
     function _checkKey(IVerifier verifier, bytes memory key) internal view virtual returns (Claim memory claim) {
-        require(address(verifier).code.length != 0, NotAVerifier(verifier));
-        (claim.verifier, claim.messageLength, claim.key) = frameClaim(verifier, key);
-        require(
-            claim.verifier != address(0) && (claim.messageLength == 32 || claim.messageLength == 40)
-                && claim.key.length >= 32 && claim.key.length <= 64
-                && keccak256(claim.key) != keccak256(new bytes(claim.key.length)),
-            InvalidKey(verifier, key)
-        );
+        return FrameClaims.resolve(verifier, key);
     }
 
     function _setFrameSigners(Signer[] memory list) private {
@@ -194,7 +179,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         _requireClaims(list, bytes32(0));
     }
 
-    /// @dev An explicit ERC-1271 or installation digest must never select the transaction hash.
+    /// @dev An explicit ERC-1271 digest must never select the transaction hash.
     function _requireDigestClaims(bytes32 digest) internal view {
         require(digest != bytes32(0), ZeroClaimDigest());
         _requireClaims(_signers(), digest);
@@ -217,14 +202,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     }
 
     function _hasClaim(Claim memory claim, bytes32 digest) private view returns (bool) {
-        // HASCLAIM compares the entire resolved claim, including both length bytes.
-        // forge-lint: disable-next-line(unsafe-typecast): _checkKey limits the key to 64 bytes.
-        uint8 keyLength = uint8(claim.key.length);
-        bytes memory input = abi.encodePacked(
-            uint8(3), uint256(uint160(claim.verifier)), keyLength, claim.messageLength, claim.key, digest
-        );
-        if (claim.messageLength == 40) input = bytes.concat(input, bytes8(0));
-        return _instruction(input) == bytes32(uint256(1));
+        return _instruction(FrameClaims.query(claim, digest)) == bytes32(uint256(1));
     }
 
     function _approve(uint256 scope) internal virtual {

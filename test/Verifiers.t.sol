@@ -273,19 +273,19 @@ contract VerifiersTest is Setup {
         assertGt(inLeanSphincs[0x20], 0, "KECCAK256");
     }
 
-    /// Account creation uses storage only on the newly created proxy.
-    function test_theFactoryReadsAndWritesNoStorage() public {
+    /// Persistent account state belongs to the proxy.
+    function test_theFactoryReadsAndWritesNoPersistentStorage() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, key);
+        vm.startPrank(address(entryPoint.senderCreator()));
         vm.record();
-        factory.create(initial, 0);
-        factory.create(initial, 42);
-        factory.create(initial, 42);
+        factory.create4337(initial, 0);
+        factory.create4337(initial, 42);
+        factory.create4337(initial, 42);
         factory.getAddress(initial, 42);
+        vm.stopPrank();
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(factory));
         assertEq(reads.length + writes.length, 0, "CREATE2 factory");
-        (reads, writes) = vm.accesses(address(initialImplementation));
-        assertEq(reads.length + writes.length, 0, "bootloader");
         (reads, writes) = vm.accesses(address(implementation));
         assertEq(reads.length + writes.length, 0, "the implementation");
     }

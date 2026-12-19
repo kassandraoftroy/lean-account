@@ -3,7 +3,6 @@ pragma solidity ^0.8.28;
 
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
-import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
 
 /// @notice Model the EIP-8141 and EIP-7851 instructions used by the accounts. The model
@@ -98,6 +97,7 @@ contract FrameModel {
         uint8 op = uint8(input[0]);
         uint256 param = uint256(bytes32(input[1:33]));
         if (op == 1) {
+            if (param == 0x02) return bytes32(uint256(uint160(sender)));
             require(param == 0x0a, Invalid("unsupported TXPARAM"));
             return bytes32(currentIndex);
         }
@@ -125,9 +125,8 @@ contract FrameModel {
         return claims[keccak256(abi.encode(transaction, verifier, _claim(key, abi.encodePacked(message))))];
     }
 
-    /// SETSELFDELEGATE of EIP-7851, by the account (the caller): records the delegation the account will have when
-    /// the frame ends, with ECDSA disabled. The instruction ends the call. (The
-    /// protocol also halts in a static context and in an account that is not a delegated EOA: not modelled.)
+    /// Record the delegation requested by a delegated account or its initcode. The protocol
+    /// installs it at frame end or code deposit respectively. Tests model the installation separately.
     mapping(address => address) public pendingDelegate;
 
     function setSelfDelegate(address delegate) external {
@@ -160,7 +159,7 @@ contract FrameModel {
     }
 }
 
-/// Keep the factory, proxy and LeanAccount unchanged. Only the Frame instructions are modeled.
+/// Substitute the instruction helper while running the production factory and account code.
 contract ModeledFrameHelper {
     FrameModel immutable MODEL;
 
@@ -178,29 +177,6 @@ contract ModeledFrameHelper {
             return "";
         }
         return abi.encode(MODEL.instruction(input));
-    }
-}
-
-/// @notice The account's real storage and validation logic with modeled Frames instructions.
-contract LeanAccountHarness is LeanAccount {
-    FrameModel immutable MODEL;
-
-    constructor(Signer[] memory initialSigners, address frameHelper_, FrameModel model)
-        LeanAccount(initialSigners, frameHelper_)
-    {
-        MODEL = model;
-    }
-
-    function _instruction(bytes memory input) internal view override returns (bytes32) {
-        return MODEL.instruction(input);
-    }
-
-    function _approve(uint256 scope) internal override {
-        MODEL.approve(scope);
-    }
-
-    function _setSelfDelegate(address delegate) internal override {
-        MODEL.setSelfDelegate(delegate);
     }
 }
 

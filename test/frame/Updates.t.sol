@@ -6,7 +6,6 @@ import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.so
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
 import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
-import {LeanAccountHarness} from "./FrameModel.sol";
 import {FrameSetup} from "./FrameSetup.sol";
 
 contract FrameUpdatesTest is FrameSetup {
@@ -82,9 +81,8 @@ contract FrameUpdatesTest is FrameSetup {
         _assertSigners(account, initial);
     }
 
-    function test_framesOnlyDelegateRequiresBothPoliciesAndRollsBackOnFailedDelegation() public {
-        LeanAccountHarness source = new LeanAccountHarness(new IPortableAccountCore.Signer[](0), frameHelper, model);
-        _delegate(address(source));
+    function test_frameRotationRequiresBothPoliciesAndRollsBackOnFailedDelegation() public {
+        _delegate(address(frameCode));
         LeanAccountBase account = LeanAccountBase(payable(alice));
         LeanSphincsSigner.Key memory original = _key("original");
         IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, original);
@@ -95,12 +93,12 @@ contract FrameUpdatesTest is FrameSetup {
 
         LeanSphincsSigner.Key memory replacement = _key("replacement");
         IPortableAccountCore.Signer[] memory next = _leanSphincsSigners(replacement.pkSeed, replacement.pkRoot);
-        bytes memory action = abi.encodeCall(account.setSignersAndMigrate, (next, address(frameCode), ""));
+        bytes memory action = abi.encodeCall(account.setSignersAndMigrate, (next, address(implementation), ""));
         // A legacy EOA can self-call with its ECDSA key. It still needs the original PQ key.
         _proved(true, replacement);
         vm.prank(alice, alice);
         vm.expectRevert(_missing(1, leanSphincsProof, keccak256(_publicKey(original))));
-        account.setSignersAndMigrate(next, address(frameCode), "");
+        account.setSignersAndMigrate(next, address(implementation), "");
 
         _proved(true, original);
         _verify(alice, APPROVE_EXECUTION_AND_PAYMENT);
@@ -122,7 +120,7 @@ contract FrameUpdatesTest is FrameSetup {
         _proveLeanSphincs(replacement, 0, hash);
         _verify(alice, APPROVE_EXECUTION_AND_PAYMENT);
         assertTrue(_senderFrame(alice, 0, action));
-        assertEq(model.pendingDelegate(alice), address(frameCode));
+        assertEq(model.pendingDelegate(alice), address(implementation));
         assertEq(account.updateNonce(), 2);
         _assertSigners(account, next);
     }
