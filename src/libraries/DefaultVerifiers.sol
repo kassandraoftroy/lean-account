@@ -14,31 +14,12 @@ library DefaultVerifiers {
 
     error UnexpectedVerifierCode(address verifier);
 
-    /// @dev Optional wallet-side profiles. The factory has no dependency on either verifier.
-    function hybridSigners(address owner, bytes20 seed, bytes20 root)
-        internal
-        view
-        returns (Core.Signer[] memory list)
-    {
-        checkEcdsa();
-        list = new Core.Signer[](2);
-        list[0] = _checked(ECDSA, abi.encodePacked(owner));
-        list[1] = _leanSphincs(seed, root);
-    }
-
-    function leanSphincsSigners(bytes20 seed, bytes20 root) internal view returns (Core.Signer[] memory list) {
-        list = new Core.Signer[](1);
-        list[0] = _leanSphincs(seed, root);
-    }
-
-    function _leanSphincs(bytes20 seed, bytes20 root) private view returns (Core.Signer memory) {
+    /// @dev Optional profile. The factory has no dependency on either verifier.
+    function leanSphincsSigner(bytes20 seed, bytes20 root) internal view returns (Core.Signer memory) {
         checkLeanSphincs();
-        return _checked(LEAN_SPHINCS, abi.encodePacked(seed, root));
-    }
-
-    function _checked(IVerifier verifier, bytes memory key) private view returns (Core.Signer memory) {
-        require(verifier.isKey(key), Core.InvalidKey(verifier, key));
-        return Core.Signer(verifier, key);
+        bytes memory key = abi.encodePacked(seed, root);
+        require(LEAN_SPHINCS.isKey(key), Core.InvalidKey(LEAN_SPHINCS, key));
+        return Core.Signer(LEAN_SPHINCS, key);
     }
 
     function checkCode() internal view {

@@ -11,6 +11,7 @@ import {FrameCode} from "../../src/libraries/FrameCode.sol";
 /// order of the EIPs.
 contract FrameHelperTest is Test {
     uint256 constant TXPARAM = 0xb0;
+    uint256 constant FRAMEDATALOAD = 0xb1;
     uint256 constant FRAMEPARAM = 0xb3;
     uint256 constant HASCLAIM = 0xb4;
     uint256 constant APPROVE = 0xaa;
@@ -110,10 +111,14 @@ contract FrameHelperTest is Test {
                 }
                 run.success = op == 0xf3;
                 return run;
-            } else if (op == TXPARAM || op == FRAMEPARAM || op == HASCLAIM || op == APPROVE || op == SETSELFDELEGATE) {
+            } else if (
+                op == TXPARAM || op == FRAMEDATALOAD || op == FRAMEPARAM || op == HASCLAIM || op == APPROVE
+                    || op == SETSELFDELEGATE
+            ) {
                 require(run.instruction == 0, "a second instruction of EIP-8141");
                 run.instruction = op;
-                uint256 inputs = op == TXPARAM || op == SETSELFDELEGATE ? 1 : op == FRAMEPARAM ? 2 : 3;
+                uint256 inputs =
+                    op == TXPARAM || op == SETSELFDELEGATE ? 1 : op == FRAMEPARAM || op == FRAMEDATALOAD ? 2 : 3;
                 run.operands = new uint256[](inputs);
                 for (uint256 i = 0; i < inputs; i++) {
                     run.operands[i] = stack[top - 1 - i];
@@ -214,9 +219,20 @@ contract FrameHelperTest is Test {
         assertEq(run.returned.length, 0);
     }
 
+    /// 0x06: FRAMEDATALOAD takes the offset on top, then the frame index.
+    function testFuzz_frameDataLoad(uint256 offset, uint256 frameIndex, uint256 answer) public pure {
+        Run memory run = _run(abi.encodePacked(hex"06", offset, frameIndex), answer);
+        assertTrue(run.success);
+        assertEq(run.instruction, FRAMEDATALOAD);
+        assertEq(run.operands.length, 2);
+        assertEq(run.operands[0], offset);
+        assertEq(run.operands[1], frameIndex);
+        assertEq(run.returned, abi.encode(answer));
+    }
+
     /// Anything else reverts, and executes none of these instructions.
     function testFuzz_anyOtherCallReverts(uint8 op, uint256 a, uint256 b, uint256 c) public pure {
-        vm.assume(op == 0 || op > 5);
+        vm.assume(op == 0 || op > 6);
         Run memory run = _run(_call(op, a, b, c), 1);
         assertFalse(run.success);
         assertEq(run.instruction, 0);
@@ -239,6 +255,7 @@ contract FrameHelperTest is Test {
             if (op >= 0x60 && op <= 0x7f) i += op - 0x5f;
         }
         assertEq(count[TXPARAM], 1);
+        assertEq(count[FRAMEDATALOAD], 1);
         assertEq(count[FRAMEPARAM], 1);
         assertEq(count[HASCLAIM], 1);
         assertEq(count[APPROVE], 1);
@@ -269,7 +286,7 @@ contract FrameHelperTest is Test {
             0xf3,
             0xfd
         ];
-        uint256 total = 5;
+        uint256 total = 6;
         for (uint256 i = 0; i < others.length; i++) {
             total += count[others[i]];
         }

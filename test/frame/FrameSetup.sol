@@ -3,7 +3,6 @@ pragma solidity ^0.8.28;
 
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {Setup} from "../utils/Setup.sol";
-import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
 import {FrameModel, LeanAccountWith4337Harness, Secp256k1VerifierModel} from "./FrameModel.sol";
 
@@ -45,8 +44,8 @@ abstract contract FrameSetup is Setup {
         _proveLeanSphincs(key, 0, sigHash);
     }
 
-    function _missing(uint256 signer, address verifier, bytes32 keyHash) internal pure returns (bytes memory) {
-        return abi.encodeWithSelector(LeanAccountBase.MissingClaim.selector, signer, verifier, keyHash);
+    function _missing(address verifier, bytes32 keyHash) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(LeanAccountBase.MissingClaim.selector, verifier, keyHash);
     }
 
     /// A new frame transaction of `sender`, and its signature hash.
@@ -72,7 +71,7 @@ abstract contract FrameSetup is Setup {
     function _verify(address account, uint256 flags) internal {
         model.verifyFrame(flags);
         vm.prank(FRAME_ENTRY_POINT);
-        LeanAccount(payable(account)).verifyFrame();
+        LeanAccountBase(payable(account)).verifyFrame();
     }
 
     /// The VERIFY frame of `account` reverts: the transaction is invalid.
@@ -80,7 +79,7 @@ abstract contract FrameSetup is Setup {
         model.verifyFrame(flags);
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert(err);
-        LeanAccount(payable(account)).verifyFrame();
+        LeanAccountBase(payable(account)).verifyFrame();
     }
 
     function _verifyReverts(address account, uint256 flags, bytes4 err) internal {

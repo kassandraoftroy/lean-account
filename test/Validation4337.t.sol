@@ -8,25 +8,25 @@ import {Execution} from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
 import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
+import {PaymentWallet} from "./utils/PaymentWallet.sol";
 import {Setup} from "./utils/Setup.sol";
 
 contract Validation4337Test is Setup {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
 
-    function _list(address owner) private view returns (Core.Signer[] memory list) {
-        list = new Core.Signer[](1);
-        list[0] = _signer(ecdsaVerifier, abi.encodePacked(owner));
+    function _owner(address owner) private view returns (Core.Signer memory) {
+        return _signer(ecdsaVerifier, abi.encodePacked(owner));
     }
 
     function _digest(PackedUserOperation memory op, bytes memory update) private view returns (bytes32) {
         LeanAccountWith4337 account = LeanAccountWith4337(payable(op.sender));
         return account.validationUpdateHash(
-            op.sender, account.updateNonce(), account.signers(), entryPoint.getUserOpHash(op), update
+            op.sender, account.updateNonce(), account.signer(), entryPoint.getUserOpHash(op), update
         );
     }
 
     function _sign(PackedUserOperation memory op, bytes memory update) private view {
-        op.signature = _updateSignature(update, _pack(_ecdsa(aliceKey, _digest(op, update))));
+        op.signature = _updateSignature(update, _ecdsa(aliceKey, _digest(op, update)));
     }
 
     function _expectRejection(uint256 index, bytes memory reason) private {
@@ -34,7 +34,7 @@ contract Validation4337Test is Setup {
     }
 
     function test_validationUpdateHashMatchesWalletTypedData() public view {
-        Core.Signer[] memory initial = _list(alice);
+        Core.Signer memory initial = _owner(alice);
         address sender = factory.getAddress(initial, 0);
         bytes32 hash = keccak256("userOpHash");
         bytes memory update = abi.encodePacked(address(implementation));
@@ -61,8 +61,49 @@ contract Validation4337Test is Setup {
         );
     }
 
+    function test_firstUserOpBindsDeploymentMigrationAndPaymentWithOnePqSignature() public {
+        LeanSphincsSigner.Key memory key = _key("first migration");
+        Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        address predicted = factory.getAddress(initial, 7);
+        PaymentWallet target = new PaymentWallet(entryPoint);
+        bytes memory payment = abi.encodeCall(target.pay, (recipient, 1 ether));
+        PackedUserOperation memory op = _deployOp(initial, 7, payment);
+        assertEq(op.sender, predicted);
+        vm.deal(predicted, 4 ether);
+        bytes memory update = abi.encodePacked(address(target));
+        // The proxy does not exist yet. Compute its digest on the factory's pinned implementation.
+        bytes32 digest =
+            implementation.validationUpdateHash(op.sender, 0, initial, entryPoint.getUserOpHash(op), update);
+        bytes memory proof = key.sign(digest, 0);
+
+        op.signature = _updateSignature(abi.encodePacked(address(implementation)), proof);
+        _expectFailedOp("AA24 signature error");
+        _handle(op);
+        assertEq(op.sender.code.length, 0);
+        assertEq(op.sender.balance, 4 ether);
+        assertEq(entryPoint.getNonce(op.sender, 0), 0);
+        assertEq(recipient.balance, 0);
+
+        op.signature = _updateSignature(update, proof);
+        assertLe(abi.encode(op).length, 8192);
+        emit log_named_uint("PQ deployment, migration and payment bytes", abi.encode(op).length);
+        _handle(op);
+        PaymentWallet account = PaymentWallet(payable(predicted));
+        assertEq(account.implementation(), address(target));
+        assertEq(account.updateNonce(), 1);
+        assertEq(entryPoint.getNonce(op.sender, 0), 1);
+        _assertSigner(account, initial);
+        assertEq(recipient.balance, 1 ether);
+
+        // The destination now verifies its own raw signature without Lean's mode prefix.
+        op = _op(predicted, "", payment);
+        op.signature = key.sign(entryPoint.getUserOpHash(op), 0);
+        _handle(op);
+        assertEq(recipient.balance, 2 ether);
+    }
+
     function test_secondMigrationCannotRedirectPendingPayment() public {
-        Core.Signer[] memory initial = _list(alice);
+        Core.Signer memory initial = _owner(alice);
         LeanAccountWith4337 account = _create(initial);
         LeanAccountWith4337 target = new LeanAccountWith4337(entryPoint, frameHelper);
         PackedUserOperation[] memory ops = new PackedUserOperation[](2);
@@ -73,7 +114,7 @@ contract Validation4337Test is Setup {
         bytes memory update = abi.encodePacked(address(implementation));
         bytes32 digest =
             target.validationUpdateHash(address(account), 1, initial, entryPoint.getUserOpHash(ops[1]), update);
-        ops[1].signature = _updateSignature(update, _pack(_ecdsa(aliceKey, digest)));
+        ops[1].signature = _updateSignature(update, _ecdsa(aliceKey, digest));
         _expectRejection(1, abi.encodeWithSelector(LeanAccountWith4337.PendingExecution.selector));
         vm.prank(bundler, bundler);
         entryPoint.handleOps(ops, beneficiary);
@@ -90,26 +131,23 @@ contract Validation4337Test is Setup {
         LeanAccountWith4337 account = _aliceAccount(original);
         LeanAccountWith4337 target = new LeanAccountWith4337(entryPoint, frameHelper);
         LeanSphincsSigner.Key memory replacement = _key("after");
-        Core.Signer[] memory next = _leanSphincsSigners(replacement.pkSeed, replacement.pkRoot);
-        bytes[] memory proofs = new bytes[](1);
-        proofs[0] = replacement.sign(account.setSignersHash(next), 0);
-        account.proveSigners4337(next, proofs);
+        Core.Signer memory next = _leanSphincsSigner(replacement.pkSeed, replacement.pkRoot);
+        bytes memory proof = replacement.sign(account.setSignerHash(next), 0);
 
         PackedUserOperation memory op = _pay(account, 20 ether);
-        op.accountGasLimits = bytes32((uint256(495_000) << 128) | 250_000);
-        op.preVerificationGas = 450_000;
-        bytes memory update = bytes.concat(bytes20(address(target)), abi.encode(next, new bytes[](0)));
-        op.signature = _updateSignature(update, _hybrid(aliceKey, original, _digest(op, update)));
-        assertLe(abi.encode(op).length, 8192);
-        emit log_named_uint("Staged rotation, migration and payment bytes", abi.encode(op).length);
+        // Two PQ proofs exceed the public mempool size limit. Submit directly to the EntryPoint.
+        bytes memory update = bytes.concat(bytes20(address(target)), abi.encode(next, proof));
+        op.signature = _updateSignature(update, original.sign(_digest(op, update), 0));
+        assertGt(abi.encode(op).length, 8192);
+        emit log_named_uint("PQ rotation, migration and payment bytes", abi.encode(op).length);
         _handleFailedExecution(op);
         assertEq(recipient.balance, 0);
         assertEq(account.implementation(), address(target));
         assertEq(account.updateNonce(), 2);
-        _assertSigners(account, next);
+        _assertSigner(account, next);
 
         op = _pay(account, 1 ether);
-        op.signature = _hybrid(aliceKey, original, entryPoint.getUserOpHash(op));
+        op.signature = _pack(original.sign(entryPoint.getUserOpHash(op), 0));
         _expectFailedOp("AA24 signature error");
         _handle(op);
         op.signature = _pack(replacement.sign(entryPoint.getUserOpHash(op), 0));
@@ -117,45 +155,43 @@ contract Validation4337Test is Setup {
         assertEq(recipient.balance, 1 ether);
         vm.prank(address(account));
         vm.expectRevert(LeanAccountWith4337.InvalidProof.selector);
-        account.setSigners4337(next, new bytes[](0));
+        account.setSigner4337(next, "");
     }
 
     function test_rotationOnlyVerifiesIncomingKeyAndExecutesBatch() public {
-        LeanAccountWith4337 account = _create(_list(alice));
+        LeanAccountWith4337 account = _create(_owner(alice));
         (address bob, uint256 bobKey) = makeAddrAndKey("bob");
-        Core.Signer[] memory next = _list(bob);
-        bytes[] memory proofs = new bytes[](1);
+        Core.Signer memory next = _owner(bob);
+
         Execution[] memory calls = new Execution[](2);
         calls[0] = Execution(address(counter), 0, abi.encodeCall(counter.increment, ()));
         calls[1] = Execution(recipient, 1 ether, "");
         PackedUserOperation memory op = _op(address(account), "", _batch(calls));
 
-        proofs[0] = _ecdsa(aliceKey, account.setSignersHash(next));
-        _sign(op, bytes.concat(bytes20(0), abi.encode(next, proofs)));
+        bytes memory proof = _ecdsa(aliceKey, account.setSignerHash(next));
+        _sign(op, bytes.concat(bytes20(0), abi.encode(next, proof)));
         _expectRejection(0, abi.encodeWithSelector(LeanAccountWith4337.InvalidProof.selector));
         _handle(op);
         assertEq(account.updateNonce(), 0);
         assertEq(recipient.balance, 0);
-        _assertSigners(account, _list(alice));
+        _assertSigner(account, _owner(alice));
 
-        proofs[0] = _ecdsa(bobKey, account.setSignersHash(next));
-        _sign(op, bytes.concat(bytes20(0), abi.encode(next, proofs)));
+        proof = _ecdsa(bobKey, account.setSignerHash(next));
+        _sign(op, bytes.concat(bytes20(0), abi.encode(next, proof)));
         _handle(op);
         assertEq(account.updateNonce(), 1);
         assertEq(account.implementation(), address(implementation));
         assertEq(counter.count(), 1);
         assertEq(recipient.balance, 1 ether);
-        _assertSigners(account, next);
+        _assertSigner(account, next);
     }
 
-    function test_invalidMigrationRollsBackRotationAndStagedProofConsumption() public {
-        LeanAccountWith4337 account = _create(_list(alice));
+    function test_invalidMigrationRollsBackRotation() public {
+        LeanAccountWith4337 account = _create(_owner(alice));
         (address bob, uint256 bobKey) = makeAddrAndKey("bob");
-        Core.Signer[] memory next = _list(bob);
-        bytes[] memory proofs = new bytes[](1);
-        proofs[0] = _ecdsa(bobKey, account.setSignersHash(next));
-        account.proveSigners4337(next, proofs);
-        bytes memory rotation = abi.encode(next, new bytes[](0));
+        Core.Signer memory next = _owner(bob);
+        bytes memory proof = _ecdsa(bobKey, account.setSignerHash(next));
+        bytes memory rotation = abi.encode(next, proof);
         PackedUserOperation memory op = _pay(account, 1 ether);
         _sign(op, bytes.concat(bytes20(address(counter)), rotation));
         _expectRejection(0, abi.encodeWithSelector(Core.InvalidImplementation.selector, address(counter)));
@@ -163,7 +199,7 @@ contract Validation4337Test is Setup {
         assertEq(entryPoint.getNonce(address(account), 0), 0);
         assertEq(account.updateNonce(), 0);
         assertEq(account.implementation(), address(implementation));
-        _assertSigners(account, _list(alice));
+        _assertSigner(account, _owner(alice));
         assertEq(recipient.balance, 0);
 
         LeanAccountWith4337 target = new LeanAccountWith4337(entryPoint, frameHelper);
@@ -171,12 +207,12 @@ contract Validation4337Test is Setup {
         _handle(op);
         assertEq(account.implementation(), address(target));
         assertEq(account.updateNonce(), 2);
-        _assertSigners(account, next);
+        _assertSigner(account, next);
         assertEq(recipient.balance, 1 ether);
     }
 
     function test_updateCannotRunArbitrarySetupOrAnUnsupportedSelector() public {
-        LeanAccountWith4337 account = _create(_list(alice));
+        LeanAccountWith4337 account = _create(_owner(alice));
         bytes memory action = abi.encodeCall(Core.migrate, (address(implementation), ""));
         PackedUserOperation memory op = _op(address(account), "", action);
         _sign(op, abi.encodePacked(address(implementation)));
@@ -191,7 +227,7 @@ contract Validation4337Test is Setup {
     }
 
     function test_malformedEnvelopeAndStaleAuthorityFailBeforeWriting() public {
-        LeanAccountWith4337 account = _create(_list(alice));
+        LeanAccountWith4337 account = _create(_owner(alice));
         PackedUserOperation memory op = _op(address(account), "", "");
         bytes32 hash = entryPoint.getUserOpHash(op);
         assertEq(_validate(account, hash, "BL01"), 1);
@@ -199,13 +235,13 @@ contract Validation4337Test is Setup {
         assertEq(_validate(account, hash, _updateSignature(new bytes(19), "")), 1);
 
         bytes memory update = abi.encodePacked(address(implementation));
-        bytes32 wrongNonce = account.validationUpdateHash(op.sender, 1, _list(alice), hash, update);
-        bytes32 wrongList = account.validationUpdateHash(op.sender, 0, _list(recipient), hash, update);
+        bytes32 wrongNonce = account.validationUpdateHash(op.sender, 1, _owner(alice), hash, update);
+        bytes32 wrongSigner = account.validationUpdateHash(op.sender, 0, _owner(recipient), hash, update);
         LeanAccountWith4337 other = new LeanAccountWith4337(entryPoint, frameHelper);
-        bytes32 wrongSource = other.validationUpdateHash(op.sender, 0, _list(alice), hash, update);
-        bytes32[4] memory invalid = [wrongNonce, wrongList, wrongSource, hash];
+        bytes32 wrongSource = other.validationUpdateHash(op.sender, 0, _owner(alice), hash, update);
+        bytes32[4] memory invalid = [wrongNonce, wrongSigner, wrongSource, hash];
         for (uint256 i; i < invalid.length; ++i) {
-            op.signature = _updateSignature(update, _pack(_ecdsa(aliceKey, invalid[i])));
+            op.signature = _updateSignature(update, _ecdsa(aliceKey, invalid[i]));
             _expectFailedOp("AA24 signature error");
             _handle(op);
         }
@@ -217,7 +253,7 @@ contract Validation4337Test is Setup {
     }
 
     function test_paymentRequiresSameEntryPointButMigrationAloneCanSwitch() public {
-        LeanAccountWith4337 account = _create(_list(alice));
+        LeanAccountWith4337 account = _create(_owner(alice));
         LeanAccountWith4337 other = new LeanAccountWith4337(new EntryPoint(), frameHelper);
         PackedUserOperation memory op = _pay(account, 1 ether);
         _sign(op, abi.encodePacked(address(other)));
@@ -237,19 +273,19 @@ contract Validation4337Test is Setup {
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         LeanAccountWith4337 account = LeanAccountWith4337(payable(alice));
         vm.deal(alice, 1 ether);
-        Core.Signer[] memory list = _list(alice);
+        Core.Signer memory initial = _owner(alice);
         vm.prank(alice);
-        account.initialize4337(list);
+        account.initialize4337(initial);
         PackedUserOperation memory op = _op(alice, "", "");
         _sign(op, abi.encodePacked(address(implementation)));
         _expectRejection(0, abi.encodeWithSelector(LeanAccountWith4337.InvalidUpdate.selector));
         _handle(op);
         assertEq(account.updateNonce(), 0);
-        _assertSigners(account, list);
+        _assertSigner(account, initial);
     }
 
     function test_laterValidationCannotRedirectAPendingApplication() public {
-        LeanAccountWith4337 account = _create(_list(alice));
+        LeanAccountWith4337 account = _create(_owner(alice));
         LeanAccountWith4337 target = new LeanAccountWith4337(entryPoint, frameHelper);
         PackedUserOperation[] memory ops = new PackedUserOperation[](2);
         ops[0] = _pay(account, 1 ether);

@@ -260,8 +260,8 @@ contract VerifiersTest is Setup {
                 if (c == 0 && (forbidden[i] == 0xf4 || forbidden[i] == 0x5c || forbidden[i] == 0x5d)) continue;
                 assertEq(count[forbidden[i]], 0, string.concat(names[c], ": instruction ", vm.toString(forbidden[i])));
             }
-            // SLOAD, SSTORE: the account's own signers, and nowhere else
-            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the account keeps its signers");
+            // SLOAD, SSTORE: the account's own signer, and nowhere else
+            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the wallet tracks activation and updates");
             else assertEq(count[0x54] + count[0x55], 0, string.concat(names[c], ": storage"));
         }
         uint256[256] memory inLeanSphincs = _instructions(address(leanSphincs));
@@ -273,19 +273,18 @@ contract VerifiersTest is Setup {
         assertGt(inLeanSphincs[0x20], 0, "KECCAK256");
     }
 
-    /// Account creation uses storage only on the newly created proxy.
-    function test_theFactoryReadsAndWritesNoStorage() public {
+    /// Persistent state lives at the proxy and the external keystore.
+    function test_theFactoryReadsAndWritesNoPersistentStorage() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, key);
+        IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        vm.startPrank(address(entryPoint.senderCreator()));
         vm.record();
-        factory.create(initial, 0);
-        factory.create(initial, 42);
-        factory.create(initial, 42);
-        factory.getAddress(initial, 42);
+        for (uint256 i; i < 2; ++i) {
+            assertEq(factory.create4337(initial, i), factory.getAddress(initial, i));
+        }
+        vm.stopPrank();
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(factory));
         assertEq(reads.length + writes.length, 0, "CREATE2 factory");
-        (reads, writes) = vm.accesses(address(initialImplementation));
-        assertEq(reads.length + writes.length, 0, "bootloader");
         (reads, writes) = vm.accesses(address(implementation));
         assertEq(reads.length + writes.length, 0, "the implementation");
     }

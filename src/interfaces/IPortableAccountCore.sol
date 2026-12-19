@@ -3,21 +3,16 @@ pragma solidity ^0.8.28;
 
 import {IVerifier} from "./IVerifier.sol";
 
-// ERC-7201 namespace shared by the bootloader, deployed proxies and delegated EOAs.
-// keccak256(abi.encode(uint256(keccak256("leanaccount.storage.LeanAccount")) - 1)) & ~bytes32(uint256(0xff))
-bytes32 constant SIGNER_STORAGE = 0x5c08e982f7811d8b28e0836222868ad6f68ac86c2eb628c4952fc30085a29b00;
-
-/// @notice One ordered, nonempty list. Every signer must authorize a change of implementation.
-///         The list lives at the account address and survives migration, including any prior rotations.
+/// @notice One signer shared by all transports, preserved across implementation changes.
 interface IPortableAccountCore {
     struct Signer {
         IVerifier verifier;
         bytes key;
     }
 
-    /// @custom:storage-location erc7201:leanaccount.storage.LeanAccount
+    /// @custom:storage-location erc7201:leanaccount.storage.PACE
     struct Layout {
-        Signer[] signers;
+        bool initialized;
         uint256 updateNonce;
     }
 
@@ -26,18 +21,19 @@ interface IPortableAccountCore {
     event Migrated(address indexed implementation);
 
     error AlreadyInitialized();
-    error NoSigners();
+    error NoSigner();
     error NotAVerifier(IVerifier verifier);
     error InvalidKey(IVerifier verifier, bytes key);
-    error DuplicateSigner(IVerifier verifier, bytes key);
-    error DuplicateFrameClaim(address frameVerifier, bytes32 frameKey);
     error NotSelf();
     error InvalidImplementation(address implementation);
     error NotPortableAccount();
-    error SignersChanged();
+    error SignerChanged();
     error UpdateNonceChanged();
 
-    function signers() external view returns (Signer[] memory);
+    function signer() external view returns (Signer memory);
+
+    /// @dev Mock keystore callback. A direct batch call must not bypass rotation checks.
+    function isKeyUpdateAuthorized() external view returns (bool);
 
     /// @notice Starts at zero after initialization. Each rotation and each migration adds one.
     ///         Independent of the transport's transaction or UserOperation nonce.

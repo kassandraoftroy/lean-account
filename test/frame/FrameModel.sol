@@ -3,8 +3,12 @@ pragma solidity ^0.8.28;
 
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
-import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
+import {IPACEKeystore} from "../../src/interfaces/IPACEKeystore.sol";
+import {PACE_KEYSTORE} from "../../src/libraries/AccountKey.sol";
+
+// Test-only address. The draft has not assigned a native delegate.
+address constant MIMIC_SCA_DELEGATE = address(0xD001);
 
 /// @notice Model the EIP-8141 and EIP-7851 instructions used by the accounts. The model
 ///         runs PROOF verifiers, answers frame queries, records approvals and tracks pending delegations.
@@ -15,7 +19,9 @@ contract FrameModel {
     uint256 constant APPROVE_EXECUTION = 2;
 
     uint256 transaction;
-    bool inTransaction;
+    // The test factory uses this getter to model a hypothetical isFrameTransaction().
+    // This introspection is our addition to the model. EIP-8141 does not provide it.
+    bool public inTransaction;
     address public sender;
     bytes32 public sigHash;
     mapping(bytes32 => bool) claims;
@@ -27,6 +33,7 @@ contract FrameModel {
 
     uint256 verifyIndex;
     uint256 currentIndex;
+    bytes32 deployWord;
     address previousTarget;
     uint256 previousStatus;
 
@@ -38,6 +45,8 @@ contract FrameModel {
     function begin(address sender_, bytes32 sigHash_) external {
         transaction++;
         verifyIndex = 0;
+        currentIndex = 0;
+        deployWord = 0;
         previousTarget = address(0);
         previousStatus = 0;
         (sender, sigHash) = (sender_, sigHash_);
@@ -86,6 +95,12 @@ contract FrameModel {
         verifyIndex++;
     }
 
+    /// The deployment is the first non-proof frame here. Only its first word is queried.
+    function deployFrame(bytes calldata data) external {
+        currentIndex = verifyIndex++;
+        deployWord = bytes32(data);
+    }
+
     /// Place the guard after VERIFY and an update, reporting that update's target and outcome.
     function beginGuard(address target, bool updated) external {
         currentIndex = verifyIndex + 2;
@@ -98,6 +113,7 @@ contract FrameModel {
         uint8 op = uint8(input[0]);
         uint256 param = uint256(bytes32(input[1:33]));
         if (op == 1) {
+            if (param == 0x02) return bytes32(uint256(uint160(sender)));
             require(param == 0x0a, Invalid("unsupported TXPARAM"));
             return bytes32(currentIndex);
         }
@@ -106,6 +122,8 @@ contract FrameModel {
             return claims[keccak256(abi.encode(transaction, param, input[33:]))] ? bytes32(uint256(1)) : bytes32(0);
         }
         uint256 index = uint256(bytes32(input[33:65]));
+        // FRAMEDATALOAD at byte zero in the current DEFAULT deployment frame.
+        if (op == 6 && index == currentIndex && index + 1 == verifyIndex && param == 0) return deployWord;
         if (op == 2 && index == verifyIndex && param == 6) return bytes32(allowedScope);
         if (op == 2 && index + 1 == currentIndex) {
             if (param == 0) return bytes32(uint256(uint160(previousTarget)));
@@ -115,7 +133,7 @@ contract FrameModel {
     }
 
     /// The flags of the VERIFY frame about to run.
-    function verifyFrame(uint256 flags) external {
+    function verifyFrame(uint256 flags) public {
         currentIndex = verifyIndex;
         allowedScope = flags & 3;
     }
@@ -125,15 +143,32 @@ contract FrameModel {
         return claims[keccak256(abi.encode(transaction, verifier, _claim(key, abi.encodePacked(message))))];
     }
 
-    /// SETSELFDELEGATE of EIP-7851, by the account (the caller): records the delegation the account will have when
-    /// the frame ends, with ECDSA disabled. The instruction ends the call. (The
-    /// protocol also halts in a static context and in an account that is not a delegated EOA: not modelled.)
+    /// Record the delegation requested by a delegated account or its initcode. The protocol
+    /// installs it at frame end or code deposit respectively. Tests model the installation separately.
     mapping(address => address) public pendingDelegate;
 
     function setSelfDelegate(address delegate) external {
         require(inTransaction, Invalid("SETSELFDELEGATE outside a transaction of the model"));
         require(delegate != address(0) && !refuseDelegation, LeanAccountBase.FrameInstructionFailed());
+        // Creation rule from forshtat/EIPs#11. The registration must already exist at this instruction.
+        if (delegate == MIMIC_SCA_DELEGATE) {
+            require(PACE_KEYSTORE.readKey(msg.sender).proofVerifier != address(0), Invalid("no registered key"));
+        }
         pendingDelegate[msg.sender] = delegate;
+    }
+
+    /// Model the first empty VERIFY against the external key, independently of the constructor's check.
+    function verifyNative(address account, uint256 flags, bytes calldata data) external {
+        verifyFrame(flags);
+        require(pendingDelegate[account] == MIMIC_SCA_DELEGATE && data.length == 0, Invalid("bad native VERIFY"));
+        IPACEKeystore.Key memory row = PACE_KEYSTORE.readKey(account);
+        bytes memory claim = _claim(row.key, new bytes(row.messageLength));
+        require(
+            row.proofVerifier == address(0x81a3) && row.messageLength == 40 && row.key.length == 40
+                && claims[keccak256(abi.encode(transaction, row.proofVerifier, claim))],
+            Invalid("missing PQ claim")
+        );
+        _approve(account, allowedScope);
     }
 
     /// For the tests: SETSELFDELEGATE halts whatever the address.
@@ -145,7 +180,10 @@ contract FrameModel {
 
     /// APPROVE, by the account that runs the frame (the caller: the frame's target).
     function approve(uint256 scope) external {
-        address target = msg.sender;
+        _approve(msg.sender, scope);
+    }
+
+    function _approve(address target, uint256 scope) private {
         require(scope != 0 && scope & ~allowedScope == 0, ApproveReverts("the frame's flags do not allow this scope"));
         if (scope & APPROVE_EXECUTION != 0) {
             require(!senderApproved, ApproveReverts("the sender has approved already"));
@@ -160,7 +198,7 @@ contract FrameModel {
     }
 }
 
-/// Keep the factory, proxy and LeanAccount unchanged. Only the Frame instructions are modeled.
+/// Substitute the instruction helper while running the production factory and account code.
 contract ModeledFrameHelper {
     FrameModel immutable MODEL;
 
@@ -178,29 +216,6 @@ contract ModeledFrameHelper {
             return "";
         }
         return abi.encode(MODEL.instruction(input));
-    }
-}
-
-/// @notice The account's real storage and validation logic with modeled Frames instructions.
-contract LeanAccountHarness is LeanAccount {
-    FrameModel immutable MODEL;
-
-    constructor(Signer[] memory initialSigners, address frameHelper_, FrameModel model)
-        LeanAccount(initialSigners, frameHelper_)
-    {
-        MODEL = model;
-    }
-
-    function _instruction(bytes memory input) internal view override returns (bytes32) {
-        return MODEL.instruction(input);
-    }
-
-    function _approve(uint256 scope) internal override {
-        MODEL.approve(scope);
-    }
-
-    function _setSelfDelegate(address delegate) internal override {
-        MODEL.setSelfDelegate(delegate);
     }
 }
 
