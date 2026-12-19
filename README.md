@@ -12,10 +12,41 @@ key, the owner chooses the initial account on each chain by signing one of three
 | Frame transaction | `createProxyWithFrame` | `LeanAccountWith4337` behind an ERC-1967 proxy |
 | ERC-4337 UserOperation | `create4337` | The same `LeanAccountWith4337` proxy |
 
-[`Bootloader.sol`](src/Bootloader.sol) runs once. On the native path the protocol supplies the
-account behavior. On the proxy path [`LeanAccountWith4337`](src/LeanAccountWith4337.sol)
-supports ERC-4337, Frames, ERC-1271, rotation and portable migration. Neither path requires a
-separate keystore contract.
+[`Bootloader.sol`](src/Bootloader.sol) runs once. The native path models the
+[single-PQ-key draft of the SCA-compatible default account](https://github.com/forshtat/EIPs/blob/3a7dea6a0c2aad8a1b3e80175ad31d4df3f33b9c/EIPS/EIP-0000.md#account-representation).
+The protocol supplies the native account behavior. On either proxy path,
+[`LeanAccountWith4337`](src/LeanAccountWith4337.sol) supports ERC-4337, Frames, ERC-1271,
+rotation and portable migration. All three routes use the same [mock PACE keystore](#shared-pace-keystore).
+
+```text
+                  Initial credential + index
+                              │
+     ┌─────────────────────────────────────────────────┐
+     │ 1. UniversalAccountFactory                      │
+     │    Derive one address and accept a signed route │
+     └────────────────────────┬────────────────────────┘
+                              ▼
+     ┌─────────────────────────────────────────────────┐
+     │ 2. Bootloader · CREATE2 initcode only           │
+     │    Install the chosen account at that address   │
+     └───────────┬────────────────────────┬────────────┘
+              Frames              Frames or ERC-4337
+                 ▼                        ▼
+     ┌──────────────────────┬──────────────────────────┐
+     │ 3. Native default    │ 3. LeanAccountWith4337   │
+     │    Protocol handler  │    ERC-1967 proxy        │
+     │    Fixed key in mock │    Key rotation          │
+     └───────────┬──────────┴─────────────┬────────────┘
+                 ▼                        ▼
+     ┌─────────────────────────────────────────────────┐
+     │ 4. Portable Account Core (PACE) · sketch        │
+     │    One external key record per account          │
+     │    Shared key encoding and handoff rules        │
+     └─────────────────────────────────────────────────┘
+```
+
+Layer 4 is shared infrastructure. The native account uses the PACE key record and the
+protocol's set-delegate operation. Programmable wallets also implement `migrate` and `updateNonce`.
 
 > [!IMPORTANT]
 > **Hypothetical addition to the protocol.** For this sketch we assume the EVM exposes a read-only
@@ -26,8 +57,8 @@ separate keystore contract.
 > The same creation code needs a safe way to obtain false there too.
 > The [factory](src/UniversalAccountFactory.sol) currently returns false, so **only ERC-4337
 > creation works with this build**. The [Frame deployment tests](test/frame/Bootloader.t.sol)
-> supply the hypothetical flag from the model. A deployed factory will not gain this feature
-> automatically when a chain activates Frames.
+> supply the hypothetical flag and a test address for the unassigned native delegate.
+> A deployed factory will not gain these features automatically when a chain activates Frames.
 
 ## Fresh accounts
 
@@ -53,11 +84,11 @@ The ERC-4337 proxy starts with `LeanAccountWith4337`. The owner can keep it or s
 compatible wallet [in the first UserOperation](#choosing-another-wallet-on-first-use).
 The choice of destination never enters the CREATE2 inputs.
 
-**Before funding the address**, check the adapter code and public key on every intended chain.
+**Before funding the address**, check the keystore, adapter code and public key on every intended chain.
 `getAddress` checks verifier presence and a nonempty key. Also call `implementation4337.checkSigner(initial)`
 on the programmable path. For native activation check the claim mapping and proof scheme on that chain.
 
-**Address change.** The updated helper, factory and Bootloader bytecode change prior predictions. Keep the
+**Address change.** The updated factory and Bootloader bytecode change prior predictions on all routes. Keep the
 original factory and derivation for old addresses. An existing proxy cannot become a native default
 account under [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate). It can use Frames
 directly on compatible chains.
@@ -95,9 +126,14 @@ use empty `initCode`.
 as `abi.encode(op)`. The sponsored counter call in the tests measures **7,936 bytes**.
 Both fit the [ERC-7562 size limit](https://eips.ethereum.org/EIPS/eip-7562#limitations) of 8,192
 bytes with a verification gas limit of 499,999. Different call data or sponsorship may exceed
-the limit. The factory uses no storage or timestamp, so its routing needs no factory stake under
-the [storage rules](https://eips.ethereum.org/EIPS/eip-7562#storage-rules). These are local
-`handleOps` tests. Public bundler acceptance remains untested.
+the limit. These measurements come from local `handleOps` tests.
+
+**Assumed keystore exception.** We assume ERC-7562 lets a deployment UserOperation read and
+initialize the sender's own [PACE keystore record](#shared-pace-keystore) without a factory
+stake. The factory therefore stays unstaked. Today's [ERC-7562 storage rules](https://eips.ethereum.org/EIPS/eip-7562#storage-rules)
+require a staked factory for this access during deployment (STO-022) and already permit an
+existing account to access its associated slots (STO-021). Tests submit directly to EntryPoint.
+Public bundler acceptance remains unverified, including for sponsored EIP-7702 setup.
 
 ### Choosing another wallet on first use
 
@@ -139,10 +175,11 @@ current frame index with `TXPARAM(0x0a)` and the signed factory selector with
 This works inside CREATE2. It still needs the hypothetical `isFrameTransaction()` check before
 any Frame instruction can run. Unknown selectors and failed deployments revert.
 
-- **Protocol default.** The constructor writes the [proposed key row](https://github.com/ethereum/EIPs/pull/12975),
-  calls `SETSELFDELEGATE(0x8141)` through the helper and returns empty data.
+- **Protocol default.** The new account registers the proved leanSPHINCS key in the keystore,
+  checks the returned verifier and key, calls `SETSELFDELEGATE(MIMIC_SCA_DELEGATE)` through
+  the helper and returns empty data. Failed installation rolls back the registration.
   [Creation-time delegation](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate) must deposit
-  exactly `0xef0101 || DEFAULT_ACCOUNT`.
+  exactly `0xef0101 || MIMIC_SCA_DELEGATE`.
 - **Programmable proxy.** The constructor runs the same initializer as the UserOperation route.
   The pinned implementation and compatible EVM verifier must be deployed. The proxy can use
   ERC-1271, receiver hooks and both transports. No UserOperation or bundler is involved in this
@@ -151,25 +188,49 @@ any Frame instruction can run. Unknown selectors and failed deployments revert.
 Both examples model the [40-byte leanSPHINCS proposal](https://github.com/ethereum/EIPs/pull/12932)
 and the hypothetical context flag. Frame validation and public propagation still need client testing.
 
-Native rotation and exit use the protocol's set-key and set-delegate operations. Pair
-delegation to wallet code with compatible initialization in an atomic batch.
+### Shared PACE keystore
 
-### Shared key storage
+**This is a minimal mock.** The native account and the programmable wallet share one
+[`IPACEKeystore`](src/interfaces/IPACEKeystore.sol) record per address on each chain.
+The [native draft](https://github.com/forshtat/EIPs/blob/3a7dea6a0c2aad8a1b3e80175ad31d4df3f33b9c/EIPS/EIP-0000.md#keystore)
+leaves the ABI, storage layout and addresses open. The [linked keystore proposal](https://github.com/oxshaman/lean-account/blob/57cda4b748e8bf49be2950497c0222f65b1f048d/ERC.md#rows)
+uses key IDs and authenticators. Here we retain the full key so an empty native `VERIFY` can
+identify the required proof. The mock omits discovery, composite policies and recovery.
 
-Both routes use [`AccountKey`](src/libraries/AccountKey.sol) and the draft's `eip8141.key` namespace.
-At `KEY_SLOT` the protocol reads `proofVerifier (20 bytes) || length (1 byte) || key`, right-padded
-to two or three words. The length determines which bytes count, even after rotation to a shorter key.
+[`MockPACEKeystore`](src/mocks/MockPACEKeystore.sol) stores the protocol verifier, message
+length, public key, ERC-7913 adapter and original adapter input length. The four words start at
+`keccak256(abi.encode(account, uint256(0)))`. The native model reads the proof fields. The
+programmable account reconstructs `signer()` by removing any left padding and checks the
+enrolled proof mapping during Frame validation. It keeps only the activation flag and update
+nonce from PACE in its own storage.
 
-| Credential | Native proof verifier | Key in the shared slot | ERC-7913 adapter input |
+| Credential | Frames verifier | Shared public key | ERC-7913 adapter input |
 | --- | --- | --- | --- |
 | leanSPHINCS | `0x81a3` | 20-byte seed followed by 20-byte root | Same 40 bytes |
-| ECDSA | `0x81a1` | Address left-padded to 32 bytes | Original 20 bytes |
+| ECDSA (programmable only) | `0x81a1` | Address left-padded to 32 bytes | Original 20 bytes |
 
-The programmable wallet also stores the EVM adapter address and original key length in one word at
-`leanaccount.storage.Signer`, with `updateNonce` in the next word. There is only one copy of the key.
-`signer()` reconstructs the adapter input by removing any left padding. Adapters whose claims cannot
-be reversed this way are unsupported on the programmable wallet. A leftover native key alone never
-initializes a delegated wallet. Check the actual code and delegation on each chain.
+The caller can write only its own row. During creation it can register once. For a live wallet
+the mock checks `isKeyUpdateAuthorized()`, a transient permission held only during a checked
+wallet write. This keeps a direct call from a batch from bypassing the wallet's rotation checks.
+
+**Rotation and handoff.** The native key is fixed in this mock. The draft leaves rotation to
+the eventual keystore. To switch to the programmable wallet, authorize set-delegate and
+self-call `initialize(initial)` in one atomic Frame batch. The wallet verifies the transaction
+claim and adopts the exact existing row without rewriting it. A prior registration alone cannot
+activate a delegated wallet. After activation either transport can rotate the signer. Each
+chain maintains its own state.
+
+**Assumed mempool rules.** For both Frames and ERC-4337 we treat the sender's own record in
+the designated PACE keystore like sender storage. For Frames this would extend the
+[EIP-8141 validation rules](https://eips.ethereum.org/EIPS/eip-8141#validation-trace-rules)
+to allow reads during validation and initial registration in the first deployment frame.
+The exception excludes other accounts' records and unrelated external storage. All other
+relay limits, including UserOperation size, still apply.
+
+For [native ERC-1271](https://github.com/forshtat/EIPs/blob/3a7dea6a0c2aad8a1b3e80175ad31d4df3f33b9c/EIPS/EIP-0000.md#native-handler),
+the draft requires a message proof in the submitting Frame transaction. Inline verification is
+specific to `eth_call`. The [programmable wallet's two modes](#erc-1271-message-signatures)
+use a different signing domain. This repository models native activation, approval and handoff.
 
 The [default profile](src/libraries/DefaultVerifiers.sol) uses `leanSphincsSigner(pkSeed, pkRoot)`.
 It checks the pinned EVM code and key encoding. The 40-byte scheme differs from the earlier
@@ -178,9 +239,12 @@ nonces. Keep the original credentials available for first use on other chains.
 
 ### ERC-6492
 
-**Counterfactual ERC-6492 deployment is unsupported in this sketch.** Only SenderCreator can call
-`create4337`, and the pinned EntryPoint v0.9 rejects `handleOps` calls from contracts. A checker
-cannot activate a new address from an application signature. The [test checker](test/ERC6492.t.sol)
+**Counterfactual ERC-6492 deployment is unsupported in this sketch.** The native draft permits
+permissionless creation for a fixed destination. Here, the same address can become either account
+type. The factory requires the owner's signed choice so a third party cannot force that decision.
+Only SenderCreator can call `create4337`, and the pinned EntryPoint v0.9 rejects `handleOps`
+calls from contracts. A checker cannot activate a new address from an application signature.
+The [test checker](test/ERC6492.t.sol)
 verifies the same message after the owner activates the account with a signed UserOperation.
 Applications can then use ERC-1271 directly.
 
@@ -193,8 +257,7 @@ can use either path with no upgrade.
 
 [`IPortableAccountCore`](src/interfaces/IPortableAccountCore.sol) defines `migrate(implementation, initData)`,
 `signer()` and `updateNonce()`. This version supports one signer. Losing it blocks rotation and migration.
-Wallets built for the old signer array require a separate transition. The singular APIs and signature
-formats below are incompatible with that version.
+Wallets that keep keys in account-local storage need a separate transition to the shared keystore.
 
 [`PortableAccountCore`](src/PortableAccountCore.sol) implements the common migration procedure.
 
@@ -203,7 +266,8 @@ formats below are incompatible with that version.
    or a `SENDER` self-call for Frames.
 2. The destination implementation must accept the current signer through
    [`IPortableImplementation.checkSigner`](src/interfaces/IPortableImplementation.sol)
-   and return `SIGNER_STORAGE`. The supplied implementation performs this check only when called directly.
+   and return [`PACE_ID`](src/libraries/AccountKey.sol), which binds the wallet storage namespace
+   and the shared keystore address. The supplied implementation checks this only when called directly.
 3. If supplied, `initData` runs by delegatecall into the new code **before** switching. It sees the account's
    storage and the caller of `migrate` (the account for a self-call, the EntryPoint
    for a direct migration UserOperation).
@@ -269,9 +333,12 @@ cross-chain history replay.
 
 ## Existing EOAs skip the factory
 
-Bob can use the proposed native set-key operation with proofs of his original ECDSA key and his new
-leanSPHINCS key. This disables the original authority on that chain. Carter can choose the programmable
-wallet directly.
+Under the [native account proposal](https://github.com/forshtat/EIPs/blob/3a7dea6a0c2aad8a1b3e80175ad31d4df3f33b9c/EIPS/EIP-0000.md#keystore),
+Bob proves his original ECDSA key and his new PQ key. After approval, an atomic pair of `SENDER`
+frames registers the new key and sets the native delegate. This disables the original authority
+on that chain. This proposal still needs a keystore rule for the incoming proof. The mock covers
+registration during creation and the programmable wallet's setup flows. Carter can choose the
+programmable wallet directly.
 
 Under the [Frames default-code migration proposal](https://eips.ethereum.org/EIPS/eip-8141#example-1c-moving-an-account-without-code-to-a-wallet),
 an EOA with no code supplies claims for its original ECDSA key and the incoming signer. Default code
@@ -373,7 +440,7 @@ execution-time migration route because `SETSELFDELEGATE` takes effect at the end
 
 ### Frames
 
-The native path models [EIP-8141 PR #12932](https://github.com/ethereum/EIPs/pull/12932)
+Both Frames paths model [EIP-8141 PR #12932](https://github.com/ethereum/EIPs/pull/12932)
 at [`4cebdca`](https://github.com/soispoke/EIPs/blob/4cebdca7c381465dfe83f761be46786e8c63489c/EIPS/eip-8141.md).
 The [published draft](https://eips.ethereum.org/EIPS/eip-8141#protocol-verifiers) still assigns
 `0x81a3` the older scheme. Check support on the target chain before using a Frames-only wallet.
@@ -401,8 +468,8 @@ The resolved claims followed by their proofs have these encodings. ECDSA uses re
 0x81a3   0x2828 || pkSeed || pkRoot || message40 || signature (6,772 bytes)
 ```
 
-To rotate, supply claims from the current and new signer and call `setSigner(next)` in a `SENDER`
-frame targeting the account itself.
+To rotate on the programmable wallet, supply claims from the current and new signer and call
+`setSigner(next)` in a `SENDER` frame targeting the account itself.
 
 For a mandatory update, place `setSigner`, `migrate` or `setSignerAndMigrate` in its own `SENDER` frame.
 To run an application only after a successful update, start the next atomic batch with a call to
@@ -432,8 +499,10 @@ only and derives different keys from upstream for the same seed.
 [`test/LeanAccount.t.sol`](test/LeanAccount.t.sol) exercises ERC-4337 against EntryPoint v0.9.
 [Deployment tests](test/AccountBootloader.t.sol) check self-funding, sponsorship, failed validation
 and reverted execution. [Storage tests](test/frame/AccountKey.t.sol) cover key encoding, rotation
-and stale state left by an earlier delegation. [Frame deployment tests](test/frame/Bootloader.t.sol)
-check the same address and key across all three routes and model the deposited delegation indicator.
+and the activation of an existing row. [Frame deployment tests](test/frame/Bootloader.t.sol)
+check the same address and key across all three routes, model the deposited delegation indicator
+and exercise an empty native `VERIFY` and first payment with the registered key. The handoff test
+models a move to the programmable wallet, rotates through Frames and then pays through ERC-4337.
 [ERC-1271 tests](test/ERC1271.t.sol) reuse a PQ signature inline and as a native claim.
 
 [`test/frame`](test/frame) models the Frame instructions, proof verification, approvals and delegated execution.
@@ -466,12 +535,13 @@ forge script script/Deploy.s.sol --rpc-url "$RPC_URL" --broadcast --slow --priva
 salt. It checks all three addresses and code hashes, including on reruns. To deploy only these dependencies,
 add `--sig "deployVerifiers()"` to the command above.
 
-The full script deploys the Frame helper and factory, and deploys the wallet when the canonical
-EntryPoint is present. The factory always pins the predicted wallet address. Verify the deterministic
+The full script deploys the mock PACE keystore, Frame helper and factory, and deploys the wallet
+when the canonical EntryPoint is present. It checks the mock's pinned address and runtime code hash.
+The factory always pins the predicted wallet address. Verify the deterministic
 deployer, EntryPoint, SenderCreator, implementation and adapter code on each chain. The script does
-not authenticate every dependency. [`DeployFrames.s.sol`](script/DeployFrames.s.sol) deploys only the
-helper and factory. Supply the adapters separately. The factory currently implements only the
-non-Frames case of the assumed transaction flag.
+not authenticate every dependency. [`DeployFrames.s.sol`](script/DeployFrames.s.sol) deploys the
+same mock, helper and factory. Supply the adapters separately.
+The factory currently implements only the non-Frames case of the assumed transaction flag.
 
 [`script/e2e.py`](script/e2e.py) uses throwaway account keys and a funded `PRIVATE_KEY`. Set `RPC_URL`,
 `UNIVERSAL_ACCOUNT_FACTORY` and optionally `DEPLOYMENT_NONCE` (default `0`). It prefunds the

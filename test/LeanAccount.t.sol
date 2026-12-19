@@ -17,6 +17,7 @@ import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Recei
 import {IERC1155Receiver} from "@openzeppelin/contracts/token/ERC1155/IERC1155Receiver.sol";
 
 import {IVerifier} from "../src/interfaces/IVerifier.sol";
+import {PACE_KEYSTORE, PACE_STORAGE} from "../src/libraries/AccountKey.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
 import {IFrameVerifier} from "../src/interfaces/IFrameVerifier.sol";
@@ -603,15 +604,26 @@ contract LeanAccountTest is Setup {
         vm.record();
         assertEq(_validate(account, userOpHash, signatures), SIG_VALIDATION_SUCCESS);
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(account));
-        // Proxy implementation, adapter metadata, and the two words of the 40-byte account key.
-        uint256 slots;
+        // Only the proxy implementation and activation flag are local.
+        bool sawImplementation;
+        bool sawActivation;
         for (uint256 i = 0; i < reads.length; i++) {
-            uint256 j = 0;
-            while (j < i && reads[j] != reads[i]) j++;
-            if (j == i) slots++;
+            if (reads[i] == IMPLEMENTATION_SLOT) sawImplementation = true;
+            else if (reads[i] == PACE_STORAGE) sawActivation = true;
+            else fail("unexpected account slot");
         }
-        assertEq(slots, 4, "slots read");
+        assertTrue(sawImplementation && sawActivation);
         assertEq(writes.length, 0, "writes");
+        (reads, writes) = vm.accesses(address(PACE_KEYSTORE));
+        uint256 base = uint256(keccak256(abi.encode(address(account), uint256(0))));
+        uint256 mask;
+        for (uint256 i; i < reads.length; ++i) {
+            uint256 offset = uint256(reads[i]) - base;
+            assertLt(offset, 4);
+            mask |= 1 << offset;
+        }
+        assertEq(mask, 15, "expected all four keystore words");
+        assertEq(writes.length, 0, "keystore writes");
         address[5] memory others = [
             address(implementation),
             address(ecdsaVerifier),

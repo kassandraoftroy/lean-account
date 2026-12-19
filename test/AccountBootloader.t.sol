@@ -7,6 +7,7 @@ import {Deploy} from "../script/Deploy.s.sol";
 import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {DefaultVerifiers} from "../src/libraries/DefaultVerifiers.sol";
+import {PACE_KEYSTORE} from "../src/libraries/AccountKey.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
 
@@ -48,6 +49,14 @@ contract AccountBootloaderTest is Setup {
         vm.etch(address(leanSphincs), hex"00");
         vm.expectRevert(abi.encodeWithSelector(DefaultVerifiers.UnexpectedVerifierCode.selector, address(leanSphincs)));
         script.deployVerifiers();
+    }
+
+    function test_deploymentRechecksSharedMockCode() public {
+        Deploy script = new Deploy();
+        script.deployMockKeystore();
+        vm.etch(address(PACE_KEYSTORE), hex"00");
+        vm.expectRevert("unexpected mock PACE keystore");
+        script.deployMockKeystore();
     }
 
     function test_predictedPqAccountPaysForItsOwnDeploymentAndFirstPayment() public {
@@ -103,6 +112,7 @@ contract AccountBootloaderTest is Setup {
         _expectFailedOp("AA24 signature error");
         _handle(op);
         assertEq(op.sender.code.length, 0);
+        assertEq(address(PACE_KEYSTORE.readKey(op.sender).adapter), address(0));
         assertEq(op.sender.balance, 2 ether);
         assertEq(entryPoint.balanceOf(op.sender), 0);
         assertEq(entryPoint.getNonce(op.sender, 0), 0);

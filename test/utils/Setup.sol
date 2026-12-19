@@ -67,7 +67,9 @@ abstract contract Setup is Test {
     uint256 aliceKey;
 
     function setUp() public virtual {
-        new Deploy().deployVerifiers();
+        Deploy script = new Deploy();
+        script.deployVerifiers();
+        script.deployMockKeystore();
         frameHelper = _deploy(FrameCode.FRAME_HELPER);
         vm.setNonce(ENTRY_POINT_V09, 1);
         deployCodeTo("EntryPoint.sol:EntryPoint", ENTRY_POINT_V09);

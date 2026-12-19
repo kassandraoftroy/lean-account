@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
+import {IPACEKeystore} from "../interfaces/IPACEKeystore.sol";
+import {IPortableAccountCore as Core} from "../interfaces/IPortableAccountCore.sol";
 import {Claim} from "./FrameClaims.sol";
 
-// ERC-7201 namespace eip8141.key, proposed in ethereum/EIPs#12975.
-bytes32 constant KEY_SLOT = 0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500;
+// Provisional zero-salt CREATE2 deployment of MockPACEKeystore for this sketch.
+IPACEKeystore constant PACE_KEYSTORE = IPACEKeystore(0x8ed2512602e501d1a3261304484a1fD095e10d9F);
 
-/// @dev The protocol reads verifier (20 bytes) || length (1 byte) || key (32..64 bytes).
+// ERC-7201 namespace leanaccount.storage.PACE. Only the activation flag and update nonce live here.
+bytes32 constant PACE_STORAGE = 0x34b58a37f1994de7f8a3377f840f7d6b7e60e5ec6d5d311c7ab2d53fee4f3c00;
+bytes32 constant PACE_ID = keccak256(abi.encode(PACE_STORAGE, PACE_KEYSTORE));
+
+/// @dev One external record for both native and programmable accounts.
 library AccountKey {
     error InvalidAccountKey();
-
-    function _words() private pure returns (bytes32[3] storage words) {
-        assembly ("memory-safe") {
-            words.slot := KEY_SLOT
-        }
-    }
+    error WrongRegisteredKey();
 
     /// @dev The adapter may use the same bytes or left-pad them, e.g. an address in a word.
     function reversible(bytes memory key, bytes memory claimKey) internal pure returns (bool) {
@@ -23,25 +23,23 @@ library AccountKey {
             && keccak256(bytes.concat(new bytes(claimKey.length - key.length), key)) == keccak256(claimKey);
     }
 
-    /// @dev Only called with a validated Frame claim. The draft ignores word 3 for short keys.
-    function store(Claim memory claim) internal {
-        // forge-lint: disable-next-line(unsafe-typecast): FrameClaims.resolve bounds the length.
-        bytes memory row = abi.encodePacked(claim.verifier, uint8(claim.key.length), claim.key, bytes32(0));
-        assembly ("memory-safe") {
-            sstore(KEY_SLOT, mload(add(row, 32)))
-            sstore(add(KEY_SLOT, 1), mload(add(row, 64)))
-            if gt(mload(row), 96) { sstore(add(KEY_SLOT, 2), mload(add(row, 96))) }
-        }
+    function read() internal view returns (IPACEKeystore.Key memory) {
+        return PACE_KEYSTORE.readKey(address(this));
     }
 
-    function read() internal view returns (address verifier, bytes memory key) {
-        bytes32[3] storage words = _words();
-        bytes32 header = words[0];
-        // forge-lint: disable-next-line(unsafe-typecast): only the first 20 bytes encode the verifier.
-        verifier = address(bytes20(header));
-        uint256 length = uint8(header[20]);
-        require(verifier != address(0) && length >= 32 && length <= 64, InvalidAccountKey());
-        bytes memory row = abi.encodePacked(header, words[1], length > 43 ? words[2] : bytes32(0));
-        key = Bytes.slice(row, 21, 21 + length);
+    function write(Core.Signer memory next, Claim memory claim, bool first) internal {
+        // forge-lint: disable-next-line(unsafe-typecast): a reversible input fits in the 64-byte claim.
+        uint8 keyLength = uint8(next.key.length);
+        IPACEKeystore.Key memory row =
+            IPACEKeystore.Key(next.verifier, keyLength, claim.verifier, claim.messageLength, claim.key);
+        if (first && address(this).code.length != 0) {
+            IPACEKeystore.Key memory existing = read();
+            if (address(existing.adapter) != address(0)) {
+                require(keccak256(abi.encode(existing)) == keccak256(abi.encode(row)), Core.SignerChanged());
+                return;
+            }
+        }
+        PACE_KEYSTORE.setKey(row);
+        require(keccak256(abi.encode(read())) == keccak256(abi.encode(row)), WrongRegisteredKey());
     }
 }

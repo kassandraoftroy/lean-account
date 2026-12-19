@@ -261,7 +261,7 @@ contract VerifiersTest is Setup {
                 assertEq(count[forbidden[i]], 0, string.concat(names[c], ": instruction ", vm.toString(forbidden[i])));
             }
             // SLOAD, SSTORE: the account's own signer, and nowhere else
-            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the account keeps its signer");
+            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the wallet tracks activation and updates");
             else assertEq(count[0x54] + count[0x55], 0, string.concat(names[c], ": storage"));
         }
         uint256[256] memory inLeanSphincs = _instructions(address(leanSphincs));
@@ -273,7 +273,7 @@ contract VerifiersTest is Setup {
         assertGt(inLeanSphincs[0x20], 0, "KECCAK256");
     }
 
-    /// Persistent account state belongs to the proxy.
+    /// Persistent state lives at the proxy and the external keystore.
     function test_theFactoryReadsAndWritesNoPersistentStorage() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);

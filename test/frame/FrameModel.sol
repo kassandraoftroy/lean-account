@@ -4,6 +4,11 @@ pragma solidity ^0.8.28;
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
+import {IPACEKeystore} from "../../src/interfaces/IPACEKeystore.sol";
+import {PACE_KEYSTORE} from "../../src/libraries/AccountKey.sol";
+
+// Test-only address. The draft has not assigned a native delegate.
+address constant MIMIC_SCA_DELEGATE = address(0xD001);
 
 /// @notice Model the EIP-8141 and EIP-7851 instructions used by the accounts. The model
 ///         runs PROOF verifiers, answers frame queries, records approvals and tracks pending delegations.
@@ -128,7 +133,7 @@ contract FrameModel {
     }
 
     /// The flags of the VERIFY frame about to run.
-    function verifyFrame(uint256 flags) external {
+    function verifyFrame(uint256 flags) public {
         currentIndex = verifyIndex;
         allowedScope = flags & 3;
     }
@@ -145,7 +150,25 @@ contract FrameModel {
     function setSelfDelegate(address delegate) external {
         require(inTransaction, Invalid("SETSELFDELEGATE outside a transaction of the model"));
         require(delegate != address(0) && !refuseDelegation, LeanAccountBase.FrameInstructionFailed());
+        // Creation rule from forshtat/EIPs#11. The registration must already exist at this instruction.
+        if (delegate == MIMIC_SCA_DELEGATE) {
+            require(PACE_KEYSTORE.readKey(msg.sender).proofVerifier != address(0), Invalid("no registered key"));
+        }
         pendingDelegate[msg.sender] = delegate;
+    }
+
+    /// Model the first empty VERIFY against the external key, independently of the constructor's check.
+    function verifyNative(address account, uint256 flags, bytes calldata data) external {
+        verifyFrame(flags);
+        require(pendingDelegate[account] == MIMIC_SCA_DELEGATE && data.length == 0, Invalid("bad native VERIFY"));
+        IPACEKeystore.Key memory row = PACE_KEYSTORE.readKey(account);
+        bytes memory claim = _claim(row.key, new bytes(row.messageLength));
+        require(
+            row.proofVerifier == address(0x81a3) && row.messageLength == 40 && row.key.length == 40
+                && claims[keccak256(abi.encode(transaction, row.proofVerifier, claim))],
+            Invalid("missing PQ claim")
+        );
+        _approve(account, allowedScope);
     }
 
     /// For the tests: SETSELFDELEGATE halts whatever the address.
@@ -157,7 +180,10 @@ contract FrameModel {
 
     /// APPROVE, by the account that runs the frame (the caller: the frame's target).
     function approve(uint256 scope) external {
-        address target = msg.sender;
+        _approve(msg.sender, scope);
+    }
+
+    function _approve(address target, uint256 scope) private {
         require(scope != 0 && scope & ~allowedScope == 0, ApproveReverts("the frame's flags do not allow this scope"));
         if (scope & APPROVE_EXECUTION != 0) {
             require(!senderApproved, ApproveReverts("the sender has approved already"));

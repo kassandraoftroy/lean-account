@@ -2,6 +2,8 @@
 pragma solidity ^0.8.28;
 
 import {console} from "forge-std/console.sol";
+import {MockPACEKeystore} from "../src/mocks/MockPACEKeystore.sol";
+import {PACE_KEYSTORE} from "../src/libraries/AccountKey.sol";
 import {FrameCode} from "../src/libraries/FrameCode.sol";
 import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
@@ -10,7 +12,19 @@ import {DeterministicDeploy} from "./DeterministicDeploy.sol";
 address constant ENTRY_POINT_V09 = 0x433709009B8330FDa32311DF1C2AFA402eD8D009;
 
 abstract contract FrameDeployment is DeterministicDeploy {
+    /// @dev Deterministic mock for this sketch, shared across every route.
+    function deployMockKeystore() public {
+        vm.startBroadcast();
+        address store = _create2(type(MockPACEKeystore).creationCode);
+        vm.stopBroadcast();
+        require(
+            store == address(PACE_KEYSTORE) && store.codehash == keccak256(type(MockPACEKeystore).runtimeCode),
+            "unexpected mock PACE keystore"
+        );
+    }
+
     function _deployFrames() internal returns (address factory, address frameHelper, bytes memory walletCreation) {
+        deployMockKeystore();
         vm.startBroadcast();
         frameHelper = _create2(FrameCode.FRAME_HELPER);
         walletCreation =
@@ -20,6 +34,7 @@ abstract contract FrameDeployment is DeterministicDeploy {
         factory =
             _create2(abi.encodePacked(type(UniversalAccountFactory).creationCode, abi.encode(predicted, frameHelper)));
         vm.stopBroadcast();
+        console.log("MockPACEKeystore       ", address(PACE_KEYSTORE));
         console.log("FrameHelper            ", frameHelper);
         console.log("UniversalAccountFactory", factory);
     }

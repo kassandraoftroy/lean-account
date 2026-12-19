@@ -536,8 +536,8 @@ contract FramesTest is FrameSetup {
         new LeanAccountWith4337(entryPoint, otherHelper);
     }
 
-    /// Trap any TLOAD or TSTORE in the dual wallet while validating a Frame. These
-    /// instructions belong exclusively to the ERC-4337 pending execution check.
+    /// Neither proxy creation nor Frame verification should need the live key write guard
+    /// or the ERC-4337 pending execution check.
     function test_verifyFrameDoesNotUseTransientStorage() public {
         bytes memory code = address(frameCode).code;
         for (uint256 i; i < code.length; ++i) {

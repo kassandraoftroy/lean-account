@@ -5,10 +5,11 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 import {ERC7913P256Verifier} from "@openzeppelin/contracts/utils/cryptography/verifiers/ERC7913P256Verifier.sol";
 import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
 import {Bootloader} from "../src/Bootloader.sol";
-import {IPortableAccountCore as Core, SIGNER_STORAGE} from "../src/interfaces/IPortableAccountCore.sol";
+import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {IPortableImplementation} from "../src/interfaces/IPortableImplementation.sol";
 import {IVerifier} from "../src/interfaces/IVerifier.sol";
-import {KEY_SLOT} from "../src/libraries/AccountKey.sol";
+import {IPACEKeystore} from "../src/interfaces/IPACEKeystore.sol";
+import {PACE_KEYSTORE, PACE_ID} from "../src/libraries/AccountKey.sol";
 import {PortableAccountCore} from "../src/PortableAccountCore.sol";
 import {EcdsaVerifier} from "../src/verifiers/EcdsaVerifier.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
@@ -19,7 +20,7 @@ contract SetupWallet is PortableAccountCore, IPortableImplementation {
     uint256 public setting;
 
     function checkSigner(Signer calldata) external pure returns (bytes32) {
-        return SIGNER_STORAGE;
+        return PACE_ID;
     }
 
     function setup(uint256 value) external onlySelf {
@@ -28,14 +29,18 @@ contract SetupWallet is PortableAccountCore, IPortableImplementation {
     }
 
     function changePolicy() external onlySelf {
-        delete _layout().adapter;
+        delete _layout().initialized;
     }
 
     function changeFrameVerifier() external onlySelf {
-        // Change just the last bit of the 20-byte verifier, preserving the length and key.
+        // A delegatecall can change even the write guard. The post-setup comparison must catch this.
+        IPACEKeystore.Key memory row = PACE_KEYSTORE.readKey(address(this));
+        row.proofVerifier = address(0xdead);
+        bytes32 slot = keccak256("leanaccount.transient.WritingKey");
         assembly ("memory-safe") {
-            sstore(KEY_SLOT, xor(sload(KEY_SLOT), shl(96, 1)))
+            tstore(slot, 1)
         }
+        PACE_KEYSTORE.setKey(row);
     }
 
     function nestedMigration(address destination) external onlySelf {
@@ -132,8 +137,7 @@ contract GenericBootloaderTest is Setup {
         Core account = Core(factory.create4337(initial, 0));
         SetupWallet wallet = new SetupWallet();
         address wrong = address(new DifferentLayout());
-        bytes32 header = vm.load(predicted, KEY_SLOT);
-        assertEq(address(bytes20(header)), SECP256K1_VERIFIER);
+        assertEq(PACE_KEYSTORE.readKey(predicted).proofVerifier, SECP256K1_VERIFIER);
         vm.startPrank(predicted);
         vm.expectRevert(abi.encodeWithSelector(Core.InvalidImplementation.selector, wrong));
         account.migrate(wrong, "");
@@ -141,7 +145,7 @@ contract GenericBootloaderTest is Setup {
         account.migrate(address(wallet), abi.encodeCall(wallet.changePolicy, ()));
         vm.expectRevert(Core.SignerChanged.selector);
         account.migrate(address(wallet), abi.encodeCall(wallet.changeFrameVerifier, ()));
-        assertEq(vm.load(predicted, KEY_SLOT), header);
+        assertEq(PACE_KEYSTORE.readKey(predicted).proofVerifier, SECP256K1_VERIFIER);
         vm.expectRevert(Core.UpdateNonceChanged.selector);
         account.migrate(address(wallet), abi.encodeCall(wallet.nestedMigration, (address(implementation))));
         assertEq(account.updateNonce(), 0);

@@ -8,7 +8,7 @@ import {IPortableAccountCore as Core} from "./IPortableAccountCore.sol";
 interface IUniversalAccountFactory {
     function getAddress(Core.Signer calldata initial, uint256 deploymentNonce) external view returns (address);
 
-    /// @notice DEFAULT deploy frame only. Requires a transaction proof for the single initial key.
+    /// @notice DEFAULT deploy frame only. Requires a transaction proof for the initial leanSPHINCS key.
     function createNative(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address);
 
     /// @notice DEFAULT deploy frame selecting the same proxy as create4337.
@@ -19,6 +19,9 @@ interface IUniversalAccountFactory {
 
     /// @dev Assumed transaction context, available inside CREATE2 as well as at the factory.
     function isFrameTransaction() external view returns (bool);
+
+    /// @notice Protocol delegation target. Zero while unassigned.
+    function nativeDelegate() external view returns (address);
 
     function implementation4337() external view returns (address);
     function frameHelper() external view returns (address);

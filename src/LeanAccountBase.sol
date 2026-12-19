@@ -6,8 +6,8 @@ import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {FrameClaims, Claim} from "./libraries/FrameClaims.sol";
 import {IPortableImplementation} from "./interfaces/IPortableImplementation.sol";
-import {SIGNER_STORAGE} from "./interfaces/IPortableAccountCore.sol";
-import {AccountKey} from "./libraries/AccountKey.sol";
+import {IPACEKeystore} from "./interfaces/IPACEKeystore.sol";
+import {AccountKey, PACE_ID} from "./libraries/AccountKey.sol";
 import {IVerifier} from "./interfaces/IVerifier.sol";
 import {PortableAccountCore} from "./PortableAccountCore.sol";
 import {FrameCode} from "./libraries/FrameCode.sol";
@@ -105,7 +105,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     function checkSigner(Signer calldata current) external view returns (bytes32) {
         require(address(this) == IMPLEMENTATION, NotPortableAccount());
         _checkKey(current.verifier, current.key);
-        return SIGNER_STORAGE;
+        return PACE_ID;
     }
 
     function _authorizeMigration() internal virtual override onlySelf {
@@ -149,11 +149,15 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
 
     /// @dev An adapter must still name exactly the enrolled proof verifier and key.
     function _requireCurrentClaim(bytes32 digest) private view {
-        Signer memory current = signer();
+        IPACEKeystore.Key memory row = _activeKey();
+        Signer memory current = _signerFrom(row);
         require(address(current.verifier) != address(0), NoSigner());
         Claim memory claim = _checkKey(current.verifier, current.key);
-        (address verifier, bytes memory key) = AccountKey.read();
-        require(claim.verifier == verifier && keccak256(claim.key) == keccak256(key), AccountKey.InvalidAccountKey());
+        require(
+            claim.verifier == row.proofVerifier && claim.messageLength == row.messageLength
+                && keccak256(claim.key) == keccak256(row.key),
+            AccountKey.InvalidAccountKey()
+        );
         _requireClaim(claim, digest);
     }
 

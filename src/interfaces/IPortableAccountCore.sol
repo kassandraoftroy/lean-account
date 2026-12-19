@@ -3,9 +3,6 @@ pragma solidity ^0.8.28;
 
 import {IVerifier} from "./IVerifier.sol";
 
-// ERC-7201 namespace leanaccount.storage.Signer. The key itself lives at eip8141.key.
-bytes32 constant SIGNER_STORAGE = 0x774aa185e783699d488c9663a4a13d536fd83a63b16332fc393afa917d7f9600;
-
 /// @notice One signer shared by all transports, preserved across implementation changes.
 interface IPortableAccountCore {
     struct Signer {
@@ -13,10 +10,9 @@ interface IPortableAccountCore {
         bytes key;
     }
 
-    /// @custom:storage-location erc7201:leanaccount.storage.Signer
+    /// @custom:storage-location erc7201:leanaccount.storage.PACE
     struct Layout {
-        IVerifier adapter;
-        uint8 keyLength;
+        bool initialized;
         uint256 updateNonce;
     }
 
@@ -35,6 +31,9 @@ interface IPortableAccountCore {
     error UpdateNonceChanged();
 
     function signer() external view returns (Signer memory);
+
+    /// @dev Mock keystore callback. A direct batch call must not bypass rotation checks.
+    function isKeyUpdateAuthorized() external view returns (bool);
 
     /// @notice Starts at zero after initialization. Each rotation and each migration adds one.
     ///         Independent of the transport's transaction or UserOperation nonce.

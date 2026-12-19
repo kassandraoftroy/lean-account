@@ -3,7 +3,7 @@ pragma solidity ^0.8.28;
 
 import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {Bootloader, DEFAULT_ACCOUNT} from "./Bootloader.sol";
+import {Bootloader} from "./Bootloader.sol";
 import {LeanAccountWith4337} from "./LeanAccountWith4337.sol";
 import {IPortableAccountCore as Core} from "./interfaces/IPortableAccountCore.sol";
 import {IUniversalAccountFactory} from "./interfaces/IUniversalAccountFactory.sol";
@@ -45,6 +45,11 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         return false;
     }
 
+    /// @dev The native target is unassigned in forshtat/EIPs#11. Only the test model supplies it.
+    function nativeDelegate() public view virtual returns (address) {
+        return address(0);
+    }
+
     /// @dev Only SenderCreator can use this path. EntryPoint then validates the signature covering
     ///      initCode and the first action. Failed validation rolls back creation.
     function create4337(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address account) {
@@ -68,7 +73,7 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         account = _deployFromFrame(initial, deploymentNonce);
         // EIP-7851 deposits the indicator at creation, before CREATE2 returns.
         require(
-            _depositedCodeHash(account) == keccak256(abi.encodePacked(hex"ef0101", DEFAULT_ACCOUNT)), WrongDelegation()
+            _depositedCodeHash(account) == keccak256(abi.encodePacked(hex"ef0101", nativeDelegate())), WrongDelegation()
         );
     }
 
