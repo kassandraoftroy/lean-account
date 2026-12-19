@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Deploy and use a wallet through ERC-4337.
 
-    1. one leanSPHINCS key signs deployment and the UserOperation carrying it and the first payment
+    1. one leanSPHINCS signature authorizes deployment and the first payment in one UserOperation
     2. the current key authorizes rotation, including the new key's proof of possession
     3. the account makes a payment with the new leanSPHINCS key
 
-Deployment and rotation each carry two leanSPHINCS signatures and exceed public mempool size limits.
+Only rotation carries two leanSPHINCS signatures and exceeds the public mempool size limit.
 By default a throwaway key sends a transaction to EntryPoint.handleOps, even when the funder's key has an
 EIP-7702 delegation. Set BUNDLER_URL to try a compatible private bundler first, with direct submission
 on rejection. The leanSPHINCS signatures use the upstream reference signer in
@@ -15,7 +15,7 @@ lib/lean-sphincs/evm/sphincs.py (key generation can take several minutes).
     PRIVATE_KEY                a test key that funds the account and the handleOps sender
     UNIVERSAL_ACCOUNT_FACTORY  the UniversalAccountFactory address from Deploy.s.sol
     DEPLOYMENT_NONCE           optional uint256 account index for these keys (defaults to 0)
-    BUNDLER_URL                optional private bundler accepting the larger UserOperations
+    BUNDLER_URL                optional private bundler accepting the larger rotation UserOperation
     E2E_STATE                  optional file of keys, reusable across account indices
     RECIPIENT                  optional payment recipient (defaults to the address of PRIVATE_KEY)
 
@@ -128,7 +128,7 @@ class Account:
         """A signed user operation at the account's next nonce, as the tuple `cast` takes and as a bundler takes it."""
         nonce = int(call(self.entry_point, "getNonce(address,uint192)(uint256)", self.address, "0").split()[0])
         verification_gas = 499_999 if deploy or update else 400_000
-        pre_verification_gas = 750_000 if deploy or update else 450_000
+        pre_verification_gas = 750_000 if update else 450_000
         call_gas = 30_000 if update else 150_000  # An update with empty callData skips execution.
         fields = dict(sender=self.address, nonce=hex(nonce), callData=call_data, callGasLimit=hex(call_gas),
                       verificationGasLimit=hex(verification_gas), preVerificationGas=hex(pre_verification_gas),
@@ -136,13 +136,9 @@ class Account:
         # The EntryPoint hashes factory || factoryData. The bundler expects those two fields separately.
         init_code = "0x"
         if deploy:
-            # Sign the deployment first. The UserOperation hash then commits to this authorization.
-            deadline = str(int(cast("block", "latest", "-f", "timestamp", "--rpc-url", RPC)) + 3600)
-            digest = call(FACTORY, "deploymentHash(address,uint256)(bytes32)", self.address, deadline)
-            proof = self.initial.sign(digest)
             fields["factory"] = FACTORY
-            fields["factoryData"] = cast("calldata", "createWithSig((address,bytes),uint256,uint256,bytes)",
-                                         self.initial.record, DEPLOYMENT_NONCE, deadline, "0x" + proof.hex())
+            fields["factoryData"] = cast("calldata", "create4337((address,bytes),uint256)",
+                                         self.initial.record, DEPLOYMENT_NONCE)
             init_code = FACTORY + fields["factoryData"][2:]
 
         def packed(signature):

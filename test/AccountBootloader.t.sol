@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {TestPaymasterAcceptAll} from "account-abstraction/test/TestPaymasterAcceptAll.sol";
 import {Deploy} from "../script/Deploy.s.sol";
 import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
-import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
 import {DefaultVerifiers} from "../src/libraries/DefaultVerifiers.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
@@ -55,10 +53,10 @@ contract AccountBootloaderTest is Setup {
     function test_predictedPqAccountPaysForItsOwnDeploymentAndFirstPayment() public {
         LeanSphincsSigner.Key memory key = _key("pq-only");
         Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        PackedUserOperation memory op = _deployOp(initial, 7, _singleCall(recipient, 1 ether, ""), key);
+        PackedUserOperation memory op = _deployOp(initial, 7, _singleCall(recipient, 1 ether, ""));
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         assertEq(op.signature.length, 1 + LEAN_SPHINCS_SIGNATURE);
-        assertGt(abi.encode(op).length, 8192);
+        assertLe(abi.encode(op).length, 8192);
         emit log_named_uint("PQ-only deploy and pay bytes", abi.encode(op).length);
         assertEq(op.paymasterAndData.length, 0);
         _expectFailedOp("AA21 didn't pay prefund");
@@ -84,10 +82,10 @@ contract AccountBootloaderTest is Setup {
         TestPaymasterAcceptAll sponsor = new TestPaymasterAcceptAll(entryPoint);
         sponsor.deposit{value: 1 ether}();
         PackedUserOperation memory op =
-            _deployOp(initial, 7, _singleCall(address(counter), 0, abi.encodeCall(counter.increment, ())), key);
+            _deployOp(initial, 7, _singleCall(address(counter), 0, abi.encodeCall(counter.increment, ())));
         op.paymasterAndData = abi.encodePacked(address(sponsor), uint128(100_000), uint128(0));
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
-        assertGt(abi.encode(op).length, 8192);
+        assertLe(abi.encode(op).length, 8192);
         emit log_named_uint("sponsored PQ deploy and action bytes", abi.encode(op).length);
         _handle(op);
         assertEq(counter.count(), 1);
@@ -96,51 +94,41 @@ contract AccountBootloaderTest is Setup {
         assertLt(sponsor.getDeposit(), 1 ether);
     }
 
-    function test_wrongDeploymentAuthorizationLeavesPrefundingUntouched() public {
+    function test_wrongSignatureRollsBackDeploymentAndPrefund() public {
         LeanSphincsSigner.Key memory key = _key("invalid");
         Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        address sender = factory.getAddress(initial, 0);
-        vm.deal(sender, 1 ether);
-        uint256 deadline = block.timestamp + 1 hours;
-        bytes memory proof = _key("different").sign(factory.deploymentHash(sender, deadline), 0);
-        vm.expectRevert(UniversalAccountFactory.InvalidAuthorization.selector);
-        factory.createWithSig(initial, 0, deadline, proof);
-        assertEq(sender.code.length, 0);
-        assertEq(sender.balance, 1 ether);
-    }
-
-    function test_deploymentSignatureCannotAuthorizeFirstPayment() public {
-        LeanSphincsSigner.Key memory key = _key("bound");
-        Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        PackedUserOperation memory op = _deployOp(initial, 7, _singleCall(recipient, 1 ether, ""), key);
+        PackedUserOperation memory op = _deployOp(initial, 7, _singleCall(recipient, 1 ether, ""));
         vm.deal(op.sender, 2 ether);
-        op.signature = _pack(key.sign(factory.deploymentHash(op.sender, block.timestamp + 1 hours), 0));
+        op.signature = _pack(_key("different").sign(entryPoint.getUserOpHash(op), 0));
         _expectFailedOp("AA24 signature error");
         _handle(op);
         assertEq(op.sender.code.length, 0);
+        assertEq(op.sender.balance, 2 ether);
+        assertEq(entryPoint.balanceOf(op.sender), 0);
         assertEq(entryPoint.getNonce(op.sender, 0), 0);
         assertEq(recipient.balance, 0);
-        op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
-        _handle(op);
-        assertEq(recipient.balance, 1 ether);
-        _assertInstalled(op.sender, initial);
     }
 
-    function test_relayingTheSignedDeploymentFirstCannotRedirectThePayment() public {
-        LeanSphincsSigner.Key memory key = _key("relay first");
+    function test_signatureBindsFactoryCallAndFirstPayment() public {
+        LeanSphincsSigner.Key memory key = _key("bound");
         Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        PackedUserOperation memory op = _deployOp(initial, 7, _singleCall(recipient, 1 ether, ""), key);
+        bytes memory payment = _singleCall(recipient, 1 ether, "");
+        PackedUserOperation memory op = _deployOp(initial, 7, payment);
         vm.deal(op.sender, 2 ether);
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
 
-        // Anyone can extract and relay the factory authorization. That consumes no UserOp nonce.
-        bytes memory initCode = op.initCode;
-        vm.prank(recipient);
-        (bool ok,) = address(factory).call(Bytes.slice(initCode, 20));
-        assertTrue(ok);
-        assertGt(op.sender.code.length, 0);
-        assertEq(recipient.balance, 0);
-        assertEq(entryPoint.getNonce(op.sender, 0), 0);
+        // Solidity accepts trailing bytes on the same factory call, but the signature binds them.
+        bytes memory original = op.initCode;
+        op.initCode = bytes.concat(original, hex"01");
+        _expectFailedOp("AA24 signature error");
+        _handle(op);
+        assertEq(op.sender.code.length, 0);
+        op.initCode = original;
+        op.callData = _singleCall(bundler, 1 ether, "");
+        _expectFailedOp("AA24 signature error");
+        _handle(op);
+        assertEq(op.sender.code.length, 0);
+        op.callData = payment;
         _handle(op);
         assertEq(recipient.balance, 1 ether);
         _assertInstalled(op.sender, initial);
@@ -149,7 +137,7 @@ contract AccountBootloaderTest is Setup {
     function test_failedFirstActionKeepsAuthorizedDeployment() public {
         LeanSphincsSigner.Key memory key = _key("revert");
         Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        PackedUserOperation memory op = _deployOp(initial, 7, _singleCall(recipient, 2 ether, ""), key);
+        PackedUserOperation memory op = _deployOp(initial, 7, _singleCall(recipient, 2 ether, ""));
         vm.deal(op.sender, 1 ether);
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handleFailedExecution(op);
@@ -157,14 +145,11 @@ contract AccountBootloaderTest is Setup {
         assertEq(recipient.balance, 0);
     }
 
-    function _assertInstalled(address sender, Core.Signer memory initial) private {
+    function _assertInstalled(address sender, Core.Signer memory initial) private view {
         LeanAccountWith4337 account = LeanAccountWith4337(payable(sender));
         assertEq(account.implementation(), address(implementation));
         assertEq(account.updateNonce(), 0);
         assertEq(entryPoint.getNonce(sender, 0), 1);
         _assertSigner(account, initial);
-        vm.prank(sender);
-        (address active,) = factory.bootContext();
-        assertEq(active, address(0));
     }
 }

@@ -32,7 +32,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
         keccak256("Initialize4337(address implementation,Signer signer)Signer(address verifier,bytes key)");
 
     IEntryPoint private immutable ENTRY_POINT;
-    address private immutable SENDER_CREATOR;
+    address public immutable senderCreator;
 
     error NotFromEntryPoint(address msgSender, address entity, address entryPoint);
     error NotInitializer();
@@ -45,7 +45,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
     constructor(IEntryPoint entryPoint_, address frameHelper_) LeanAccountBase(frameHelper_) {
         ENTRY_POINT = entryPoint_;
         // Avoid a call back into the EntryPoint during validation (ERC-7562).
-        SENDER_CREATOR = address(entryPoint_.senderCreator());
+        senderCreator = address(entryPoint_.senderCreator());
     }
 
     /// @notice Initialize an ERC-1967 proxy at creation, or a delegated EOA in a call to itself.
@@ -65,7 +65,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
     ///         The EOA separately signs the initial policy. The incoming signer authorizes the UserOperation.
     function initializeSponsored4337(Signer calldata initial, bytes calldata authorization) external {
         _requireUninitialized();
-        require(msg.sender == SENDER_CREATOR, NotInitializer());
+        require(msg.sender == senderCreator, NotInitializer());
         require(address(this).codehash == keccak256(abi.encodePacked(hex"ef0100", IMPLEMENTATION)), NotInitializer());
         (address recovered, ECDSA.RecoverError err,) =
             ECDSA.tryRecoverCalldata(sponsoredSetupHash(address(this), initial), authorization);

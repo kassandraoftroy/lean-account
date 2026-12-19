@@ -10,8 +10,8 @@ to activate it on each chain. A single leanSPHINCS key can take either path.
                 UniversalAccountFactory
                           │
                  CREATE2 Bootloader
-                   (creation only)
-                 ┌────────┴────────┐
+                isFrameTransaction()
+                 ┌── yes ─┴─ no ───┐
           Frames transaction    ERC-4337 UserOperation
                  │                 │
            Native default     ERC-1967 proxy
@@ -23,6 +23,18 @@ to activate it on each chain. A single leanSPHINCS key can take either path.
 account behavior. On the proxy path [`LeanAccountWith4337`](src/LeanAccountWith4337.sol)
 supports ERC-4337, Frames, ERC-1271, rotation and portable migration. Neither path requires a
 separate keystore contract.
+
+> [!IMPORTANT]
+> **Hypothetical addition to the protocol.** For this sketch we assume the EVM exposes a read-only
+> `isFrameTransaction()` flag, including in initcode. It returns true in a Frame transaction
+> and false otherwise, with no storage access. [EIP-8141](https://eips.ethereum.org/EIPS/eip-8141#introspection)
+> does not define this flag. Its introspection instructions halt outside Frame transactions.
+> A new opcode on Frames chains alone would leave the opcode undefined on older chains.
+> The same creation code needs a safe way to obtain false there too.
+> The [factory](src/UniversalAccountFactory.sol) currently returns false, so **only ERC-4337
+> creation works with this build**. The [native deployment tests](test/frame/Bootloader.t.sol)
+> supply the hypothetical flag from the model. A deployed factory will not gain this feature
+> automatically when a chain activates Frames.
 
 ## Fresh accounts
 
@@ -39,57 +51,56 @@ address account = Create2.computeAddress(bytes32(deploymentNonce), keccak256(cre
 
 Both paths use **identical creation bytes**. The factory and adapter addresses, key encoding
 and index must match across chains. The factory pins the helper and one ERC-4337 implementation address.
-It passes the selected route to the constructor through a sender-scoped [transient](https://eips.ethereum.org/EIPS/eip-1153)
-value, cleared immediately after creation. There is no public raw deploy function, chain-ID list or fallback
-on a failed Frame instruction. The choice is fixed by the first authorized deployment on that chain.
+The factory and constructor observe the same transaction type. No route argument or temporary
+factory storage is needed. The factory checks the caller for each route. An ordinary call cannot
+choose the proxy, and the factory rejects ERC-4337 deployment nested in a Frame transaction.
+The first authorized deployment fixes the choice on that chain.
 
 **Before funding the address**, check the adapter code and public key on every intended chain.
 `getAddress` checks verifier presence and a nonempty key. Also call `implementation4337.checkSigner(initial)`
 on the programmable path. For native activation check the claim mapping and proof scheme on that chain.
 
-**Address change.** The single-signer ABI, factory and creation code change prior predictions. Keep the
+**Address change.** The new factory and Bootloader bytecode change prior predictions. Keep the
 original factory and derivation for old addresses. An existing proxy cannot become a native default
 account under [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate). It can use Frames
 directly on compatible chains.
 
 ### First ERC-4337 UserOperation
 
-**One key, two signatures, one UserOperation.** Alice can fund the predicted address before deployment.
-The bundler pays the outer transaction up front. EntryPoint v0.9 deploys the proxy during validation,
-then the proxy uses Alice's ETH to cover the required prefund. EntryPoint pays the bundle beneficiary
-and credits unused prefund to Alice's deposit. A paymaster can cover gas if the predicted address is empty.
-
-1. Sign `factory.deploymentHash(predicted, deadline)` with the initial key. Anyone holding this proof can
-   deploy the proxy until the deadline, even separately from the UserOperation.
-2. Put that raw signature into the factory call in `initCode`. Set the first action and gas fields.
-3. Sign `entryPoint.getUserOpHash(op)` with the same key. Prefix the raw signature with `0x00`.
-   The hash covers the factory call, sender, chain, EntryPoint and first action.
+**One signature covers deployment and the first action.** Alice can fund the predicted address
+before deployment. The bundler pays the outer transaction up front. EntryPoint v0.9 deploys the
+proxy during validation, then the proxy uses Alice's ETH to cover the required prefund. EntryPoint
+pays the bundle beneficiary and credits unused prefund to Alice's deposit. A paymaster can cover
+gas if the predicted address is empty.
 
 ```solidity
 op.sender = factory.getAddress(initial, deploymentNonce);
 op.initCode = abi.encodePacked(
     address(factory),
-    abi.encodeCall(factory.createWithSig, (initial, deploymentNonce, deadline, deploymentProof))
+    abi.encodeCall(factory.create4337, (initial, deploymentNonce))
 );
-// Set nonce, callData, fees, gas limits and any paymaster data before obtaining the second signature.
+// Set nonce, callData, fees, gas limits and any paymaster data before signing.
 bytes32 digest = entryPoint.getUserOpHash(op);
 ```
+
+Sign the digest with the initial key. Set `op.signature` to `0x00 || rawSignature`. The digest
+binds the factory call, sender, chain, EntryPoint and first action. Only the pinned EntryPoint's
+[SenderCreator](https://eips.ethereum.org/EIPS/eip-4337#factory-contracts) can call `create4337`.
+The newly created account verifies the signature in `validateUserOp`. There is no separate
+deployment authorization or deadline.
 
 The [tests](test/AccountBootloader.t.sol) use the pinned EntryPoint. Failed validation rolls back
 creation in that bundle. Failed application execution can leave the account deployed with its nonce
 consumed. Check the operation result and actual account state before retrying. Later operations
-use empty `initCode` and an ordinary payment needs one signature. The deployment deadline only
-limits creation. If someone already deployed the authorized proxy, EntryPoint v0.9 skips `initCode`
-and can still process the signed payment.
+use empty `initCode`.
 
-**Public mempool limits.** This experiment uses direct `handleOps` or a compatible private bundler.
-Two leanSPHINCS proofs alone take 13,544 bytes. The local deployment with one ETH transfer
-measures **14,720 bytes** as `abi.encode(op)`. The [ERC-7562 limits](https://eips.ethereum.org/EIPS/eip-7562#limitations)
-are 8,192 bytes per packed operation and less than 500,000 verification gas. The deployment tests
-use a 499,999 verification gas limit. The factory also reads `TIMESTAMP` to enforce expiry and uses
-transient storage. [Validation rules](https://eips.ethereum.org/EIPS/eip-7562#opcode-rules) block
-`TIMESTAMP` and require a stake for the factory's own transient storage access. This sketch has no
-staking mechanism. A future increase in operation size alone would leave these constraints in place.
+**Public mempool limits.** One leanSPHINCS deployment with a payment measures **7,840 bytes**
+as `abi.encode(op)`. The sponsored counter call in the tests measures **7,936 bytes**.
+Both fit the [ERC-7562 size limit](https://eips.ethereum.org/EIPS/eip-7562#limitations) of 8,192
+bytes with a verification gas limit of 499,999. Different call data or sponsorship may exceed
+the limit. The factory uses no storage or timestamp, so its routing needs no factory stake under
+the [storage rules](https://eips.ethereum.org/EIPS/eip-7562#storage-rules). These are local
+`handleOps` tests. Public bundler acceptance remains untested.
 
 ### First Frame transaction
 
@@ -113,8 +124,8 @@ helper and returns empty data. Creation must deposit exactly `0xef0101 || DEFAUL
 Use the programmable wallet for ERC-1271, receiver hooks or ERC-4337.
 
 The [default-account draft](https://github.com/lightclient/EIPs/blob/441aaabadc22f18811908b9c446d4301a32e3927/EIPS/eip-8141.md#account-key)
-and the 40-byte leanSPHINCS proposal are modeled together. Public propagation still needs a client
-test, including how the deploy trace handles the transient read in the factory.
+and the 40-byte leanSPHINCS proposal are modeled together with the hypothetical context flag.
+Native validation and public propagation still need client testing.
 
 Native rotation and exit use the protocol's set-key and set-delegate operations. Pair
 delegation to wallet code with compatible initialization in an atomic batch.
@@ -143,12 +154,11 @@ nonces. Keep the original credentials available for first use on other chains.
 
 ### ERC-6492
 
-The same `createWithSig` call works with an [ERC-6492 checker](test/ERC6492.t.sol).
-Use the EIP-712 domain `UniversalAccountFactory`, version `1`, chain ID and factory address,
-with type `Deploy4337(address account,address implementation,uint256 deadline)`.
-The implementation is `factory.implementation4337()`. Wrap the signed factory call together with a
-separate signature over the wallet's ERC-1271 message digest. A deployment proof alone cannot
-authorize an application message.
+**Counterfactual ERC-6492 deployment is unsupported in this sketch.** Only SenderCreator can call
+`create4337`, and the pinned EntryPoint v0.9 rejects `handleOps` calls from contracts. A checker
+cannot activate a new address from an application signature. The [test checker](test/ERC6492.t.sol)
+verifies the same message after the owner activates the account with a signed UserOperation.
+Applications can then use ERC-1271 directly.
 
 ## Wallets and portability
 
@@ -256,7 +266,7 @@ bundler support remain untested.
 An [EIP-7702](https://eips.ethereum.org/EIPS/eip-7702) delegation and initialization can be sponsored
 even when the EOA holds zero ETH. The [test paymaster](test/SponsoredSetup.t.sol) covers setup and
 a first action in the same 8,064-byte UserOperation. This flow uses the EOA’s ECDSA authorization and
-one PQ signature, since it skips the factory.
+one PQ signature from the incoming signer.
 
 1. The original EOA signs the delegation to `LeanAccountWith4337` and separately signs
    `implementation.sponsoredSetupHash(eoa, initial)`. The EIP-712 domain remains `LeanAccount` version `1`
@@ -297,7 +307,7 @@ for gas estimation. All-zero placeholders can underestimate gas for both calldat
 To rotate, the proposed key signs `account.setSignerHash(next)`. This EIP-712 digest binds the
 account, chain and proposed signer. Put the raw proof in a self-call to `setSigner4337(next, proof)`
 or a validation update. The current signer authorizes the operation containing this proof.
-PQ-to-PQ rotation has the same two-proof size constraint as first use. Both proofs are inline.
+PQ-to-PQ rotation still carries two inline proofs and exceeds the public mempool size limit.
 
 ### Validation updates on ERC-4337
 
@@ -436,7 +446,8 @@ The full script deploys the Frame helper and factory, and deploys the wallet whe
 EntryPoint is present. The factory always pins the predicted wallet address. Verify the deterministic
 deployer, EntryPoint, SenderCreator, implementation and adapter code on each chain. The script does
 not authenticate every dependency. [`DeployFrames.s.sol`](script/DeployFrames.s.sol) deploys only the
-helper and factory. Supply the adapters separately.
+helper and factory. Supply the adapters separately. The factory currently implements only the
+non-Frames case of the assumed transaction flag.
 
 [`script/e2e.py`](script/e2e.py) uses throwaway account keys and a funded `PRIVATE_KEY`. Set `RPC_URL`,
 `UNIVERSAL_ACCOUNT_FACTORY` and optionally `DEPLOYMENT_NONCE` (default `0`). It prefunds the

@@ -11,16 +11,12 @@ interface IUniversalAccountFactory {
     /// @notice DEFAULT deploy frame only. Requires a transaction proof for the single initial key.
     function createNative(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address);
 
-    /// @notice Proxy deployment authorization for both UserOperation initCode and ERC-6492.
-    function deploymentHash(address account, uint256 deadline) external view returns (bytes32);
+    /// @notice Only the pinned EntryPoint's SenderCreator may initiate a proxy deployment.
+    function create4337(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address);
 
-    function createWithSig(
-        Core.Signer calldata initial,
-        uint256 deploymentNonce,
-        uint256 deadline,
-        bytes calldata signature
-    ) external returns (address);
+    /// @dev Assumed transaction context, available inside CREATE2 as well as at the factory.
+    function isFrameTransaction() external view returns (bool);
 
-    /// @dev Read by the constructor. An implementation of zero selects the native path.
-    function bootContext() external view returns (address implementation, address frameHelper);
+    function implementation4337() external view returns (address);
+    function frameHelper() external view returns (address);
 }

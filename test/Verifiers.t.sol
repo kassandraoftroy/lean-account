@@ -277,13 +277,12 @@ contract VerifiersTest is Setup {
     function test_theFactoryReadsAndWritesNoPersistentStorage() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        uint256 deadline = block.timestamp + 1 hours;
+        vm.startPrank(address(entryPoint.senderCreator()));
         vm.record();
         for (uint256 i; i < 2; ++i) {
-            address sender = factory.getAddress(initial, i);
-            bytes memory proof = key.sign(factory.deploymentHash(sender, deadline), 0);
-            factory.createWithSig(initial, i, deadline, proof);
+            assertEq(factory.create4337(initial, i), factory.getAddress(initial, i));
         }
+        vm.stopPrank();
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(factory));
         assertEq(reads.length + writes.length, 0, "CREATE2 factory");
         (reads, writes) = vm.accesses(address(implementation));

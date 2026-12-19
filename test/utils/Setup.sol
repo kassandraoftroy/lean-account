@@ -155,23 +155,16 @@ abstract contract Setup is Test {
 
     // ------------------------------------------------------------------ user operations
 
-    /// One UserOperation. The inner signature authorizes creation and the outer one authorizes use.
-    function _deployOp(
-        IPortableAccountCore.Signer memory initial,
-        uint256 index,
-        bytes memory callData,
-        LeanSphincsSigner.Key memory key
-    ) internal view returns (PackedUserOperation memory op) {
-        address sender = factory.getAddress(initial, index);
-        uint256 deadline = block.timestamp + 1 hours;
-        bytes32 digest = factory.deploymentHash(sender, deadline);
-        bytes memory proof = key.sign(digest, 0);
-        bytes memory initCode = abi.encodePacked(
-            address(factory), abi.encodeCall(factory.createWithSig, (initial, index, deadline, proof))
-        );
-        op = _op(sender, initCode, callData);
+    /// The account signature covers both the factory call and first action.
+    function _deployOp(IPortableAccountCore.Signer memory initial, uint256 index, bytes memory callData)
+        internal
+        view
+        returns (PackedUserOperation memory op)
+    {
+        bytes memory initCode = abi.encodePacked(address(factory), abi.encodeCall(factory.create4337, (initial, index)));
+        op = _op(factory.getAddress(initial, index), initCode, callData);
         op.accountGasLimits = bytes32((uint256(499_999) << 128) | 150_000);
-        op.preVerificationGas = 750_000;
+        op.preVerificationGas = 450_000;
     }
 
     /// A user operation of `sender` at its next nonce, not signed.

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
-import {SignerValidation} from "./libraries/SignerValidation.sol";
 import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {Bootloader, DEFAULT_ACCOUNT} from "./Bootloader.sol";
@@ -11,22 +9,14 @@ import {IPortableAccountCore as Core} from "./interfaces/IPortableAccountCore.so
 import {IUniversalAccountFactory} from "./interfaces/IUniversalAccountFactory.sol";
 import {FrameCode} from "./libraries/FrameCode.sol";
 
-/// @notice The owner signs a proxy deployment authorization or proves a native Frame transaction.
+/// @notice One address, activated by a signed UserOperation or a native Frame transaction.
 /// @dev No public raw CREATE2 path. The same factory can be deployed before the 4337 implementation exists.
 contract UniversalAccountFactory is IUniversalAccountFactory {
-    LeanAccountWith4337 public immutable implementation4337;
+    address public immutable implementation4337;
     address public immutable frameHelper;
 
-    bytes32 private constant DOMAIN_TYPEHASH =
-        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
-    bytes32 private constant DEPLOY_TYPEHASH =
-        keccak256("Deploy4337(address account,address implementation,uint256 deadline)");
-
-    // EIP-1153 passes one bit to the constructor without changing the address. It is scoped
-    // to the predicted sender and cleared before the next UserOperation in the bundle.
-    address private transient creating4337;
-
-    error InvalidAuthorization();
+    error Nested4337Deployment();
+    error NotSenderCreator();
     error NotFrameEntryPoint();
     error InvalidHelper();
     error WrongDelegation();
@@ -35,10 +25,10 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
     event AccountCreated(address indexed account);
 
     constructor(LeanAccountWith4337 implementation_, address helper) {
-        // Zero is reserved for native activation. The predicted implementation may have no code yet.
+        // The predicted implementation may have no code on a native-only chain.
         require(address(implementation_) != address(0), Core.InvalidImplementation(address(0)));
         require(helper.codehash == keccak256(FrameCode.FRAME_HELPER_RUNTIME), InvalidHelper());
-        implementation4337 = implementation_;
+        implementation4337 = address(implementation_);
         frameHelper = helper;
     }
 
@@ -49,46 +39,24 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         return Create2.computeAddress(bytes32(deploymentNonce), hash);
     }
 
-    function bootContext() external view returns (address, address) {
-        return (msg.sender == creating4337 ? address(implementation4337) : address(0), frameHelper);
+    /// @dev HYPOTHETICAL. EIP-8141 does not define this predicate. This build supports
+    ///      non-Frames transactions only. The test harness supplies the assumed context.
+    function isFrameTransaction() public view virtual returns (bool) {
+        return false;
     }
 
-    /// @dev The predicted address already commits to the initial signer and index.
-    function deploymentHash(address account, uint256 deadline) public view returns (bytes32) {
-        bytes32 domain = keccak256(
-            abi.encode(
-                DOMAIN_TYPEHASH, keccak256("UniversalAccountFactory"), keccak256("1"), block.chainid, address(this)
-            )
-        );
-        return MessageHashUtils.toTypedDataHash(
-            domain, keccak256(abi.encode(DEPLOY_TYPEHASH, account, implementation4337, deadline))
-        );
-    }
-
-    function createWithSig(
-        Core.Signer calldata initial,
-        uint256 deploymentNonce,
-        uint256 deadline,
-        bytes calldata signature
-    ) external returns (address account) {
+    /// @dev Only SenderCreator can deploy. EntryPoint then validates the signature covering
+    ///      initCode and the first action. Failed validation rolls back creation.
+    function create4337(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address account) {
+        require(!isFrameTransaction(), Nested4337Deployment());
+        require(msg.sender == LeanAccountWith4337(payable(implementation4337)).senderCreator(), NotSenderCreator());
         account = getAddress(initial, deploymentNonce);
-        if (account.code.length != 0) {
-            require(account.codehash == keccak256(type(ERC1967Proxy).runtimeCode), UnexpectedAccountCode());
-            return account;
-        }
-        require(
-            block.timestamp <= deadline
-                && SignerValidation.verify(initial, deploymentHash(account, deadline), signature),
-            InvalidAuthorization()
-        );
-        creating4337 = account;
-        address deployed = _deploy(initial, deploymentNonce);
-        delete creating4337;
-        assert(deployed == account);
+        if (account.code.length == 0) return _deploy(initial, deploymentNonce);
+        require(account.codehash == keccak256(type(ERC1967Proxy).runtimeCode), UnexpectedAccountCode());
     }
 
     function createNative(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address account) {
-        require(msg.sender == address(0xaa), NotFrameEntryPoint());
+        require(msg.sender == address(0xaa) && isFrameTransaction(), NotFrameEntryPoint());
         account = _deploy(initial, deploymentNonce);
         // EIP-7851 deposits the indicator at creation, before CREATE2 returns.
         require(

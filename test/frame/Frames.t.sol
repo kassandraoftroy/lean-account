@@ -336,7 +336,7 @@ contract FramesTest is FrameSetup {
         vm.deal(sender, 10 ether);
         assertEq(sender.code.length, 0);
 
-        PackedUserOperation memory op = _deployOp(initial, 0, _singleCall(recipient, 1 ether, ""), key);
+        PackedUserOperation memory op = _deployOp(initial, 0, _singleCall(recipient, 1 ether, ""));
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
         assertEq(recipient.balance, 1 ether);

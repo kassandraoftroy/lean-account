@@ -2,7 +2,6 @@
 pragma solidity ^0.8.28;
 
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {P256} from "@openzeppelin/contracts/utils/cryptography/P256.sol";
 import {ERC7913P256Verifier} from "@openzeppelin/contracts/utils/cryptography/verifiers/ERC7913P256Verifier.sol";
 import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
 import {Bootloader} from "../src/Bootloader.sol";
@@ -53,8 +52,6 @@ contract DifferentLayout is IPortableImplementation {
 }
 
 contract GenericBootloaderTest is Setup {
-    using LeanSphincsSigner for LeanSphincsSigner.Key;
-
     function _single() private view returns (Core.Signer memory list) {
         list = _signer(ecdsaVerifier, abi.encodePacked(alice));
     }
@@ -83,10 +80,10 @@ contract GenericBootloaderTest is Setup {
         address predicted = factory.getAddress(initial, deploymentNonce);
         assertEq(predicted, _expectedAddress(initial, deploymentNonce));
         assertNotEq(predicted, factory.getAddress(initial, deploymentNonce ^ 1));
-        uint256 deadline = block.timestamp + 1 hours;
-        bytes memory proof = _ecdsa(aliceKey, factory.deploymentHash(predicted, deadline));
-        assertEq(factory.createWithSig(initial, deploymentNonce, deadline, proof), predicted);
-        assertEq(factory.createWithSig(initial, deploymentNonce, deadline, proof), predicted);
+        vm.startPrank(address(entryPoint.senderCreator()));
+        assertEq(factory.create4337(initial, deploymentNonce), predicted);
+        assertEq(factory.create4337(initial, deploymentNonce), predicted);
+        vm.stopPrank();
         _assertSigner(Core(predicted), initial);
         assertEq(predicted.codehash, keccak256(type(ERC1967Proxy).runtimeCode));
         assertEq(Core(predicted).updateNonce(), 0);
@@ -96,22 +93,22 @@ contract GenericBootloaderTest is Setup {
         LeanSphincsSigner.Key memory key = _key("same");
         Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         address predicted = factory.getAddress(initial, 0);
+        address senderCreator = address(entryPoint.senderCreator());
         vm.chainId(block.chainid + 1);
         vm.etch(address(entryPoint), "");
         vm.etch(address(implementation), "");
         assertEq(factory.getAddress(initial, 0), predicted);
-        uint256 deadline = block.timestamp + 1 hours;
-        bytes memory proof = key.sign(factory.deploymentHash(predicted, deadline), 0);
+        vm.prank(senderCreator);
         vm.expectRevert();
-        factory.createWithSig(initial, 0, deadline, proof);
+        factory.create4337(initial, 0);
         assertEq(predicted.code.length, 0);
     }
 
     function test_untrustedDeployersCannotSelectEitherRoute() public {
         Core.Signer memory initial = _single();
         address predicted = factory.getAddress(initial, 0);
-        vm.expectRevert(UniversalAccountFactory.InvalidAuthorization.selector);
-        factory.createWithSig(initial, 0, block.timestamp, "");
+        vm.expectRevert(UniversalAccountFactory.NotSenderCreator.selector);
+        factory.create4337(initial, 0);
         vm.expectRevert(UniversalAccountFactory.NotFrameEntryPoint.selector);
         factory.createNative(initial, 0);
         assertEq(predicted.code.length, 0);
@@ -121,63 +118,16 @@ contract GenericBootloaderTest is Setup {
         Core.Signer memory initial = _single();
         address predicted = factory.getAddress(initial, 0);
         vm.etch(predicted, abi.encodePacked(hex"ef0100", address(implementation)));
+        vm.prank(address(entryPoint.senderCreator()));
         vm.expectRevert(UniversalAccountFactory.UnexpectedAccountCode.selector);
-        factory.createWithSig(initial, 0, block.timestamp, "");
-    }
-
-    function test_relayAuthorizationBindsChainCredentialsIndexAndExpiry() public {
-        Core.Signer memory initial = _single();
-        address predicted = factory.getAddress(initial, 0);
-        uint256 chain = vm.getChainId();
-        uint256 deadline = vm.getBlockTimestamp() + 1 hours;
-        bytes32 domain = keccak256(
-            abi.encode(
-                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
-                keccak256("UniversalAccountFactory"),
-                keccak256("1"),
-                chain,
-                address(factory)
-            )
-        );
-        bytes32 message = keccak256(
-            abi.encode(
-                keccak256("Deploy4337(address account,address implementation,uint256 deadline)"),
-                predicted,
-                address(implementation),
-                deadline
-            )
-        );
-        bytes32 digest = keccak256(abi.encodePacked(hex"1901", domain, message));
-        assertEq(factory.deploymentHash(predicted, deadline), digest);
-        bytes memory proof = _ecdsa(aliceKey, digest);
-        vm.expectRevert(UniversalAccountFactory.InvalidAuthorization.selector);
-        factory.createWithSig(initial, 1, deadline, proof);
-        initial.key = abi.encodePacked(recipient);
-        vm.expectRevert(UniversalAccountFactory.InvalidAuthorization.selector);
-        factory.createWithSig(initial, 0, deadline, proof);
-        initial = _single();
-        vm.expectRevert(UniversalAccountFactory.InvalidAuthorization.selector);
-        factory.createWithSig(initial, 0, deadline + 1, proof);
-        vm.chainId(chain + 1);
-        vm.expectRevert(UniversalAccountFactory.InvalidAuthorization.selector);
-        factory.createWithSig(initial, 0, deadline, proof);
-        vm.chainId(chain);
-        vm.warp(deadline + 1);
-        vm.expectRevert(UniversalAccountFactory.InvalidAuthorization.selector);
-        factory.createWithSig(initial, 0, deadline, proof);
-        assertEq(predicted.code.length, 0);
-        vm.warp(deadline);
-        vm.prank(recipient);
-        assertEq(factory.createWithSig(initial, 0, deadline, proof), predicted);
-        _assertSigner(Core(predicted), initial);
+        factory.create4337(initial, 0);
     }
 
     function test_deployedProxyCanRetryMigrationAfterIncompatibleOrNestedSetup() public {
         Core.Signer memory initial = _single();
         address predicted = factory.getAddress(initial, 0);
-        uint256 deadline = block.timestamp + 1 hours;
-        bytes memory proof = _ecdsa(aliceKey, factory.deploymentHash(predicted, deadline));
-        Core account = Core(factory.createWithSig(initial, 0, deadline, proof));
+        vm.prank(address(entryPoint.senderCreator()));
+        Core account = Core(factory.create4337(initial, 0));
         SetupWallet wallet = new SetupWallet();
         address wrong = address(new DifferentLayout());
         bytes32 header = vm.load(predicted, KEY_SLOT);
@@ -214,11 +164,9 @@ contract GenericBootloaderTest is Setup {
         (uint256 x, uint256 y) = vm.publicKeyP256(aliceKey);
         Core.Signer memory list = _signer(IVerifier(address(new ERC7913P256Verifier())), abi.encode(x, y));
         address predicted = factory.getAddress(list, 0);
-        uint256 deadline = block.timestamp + 1 hours;
-        (bytes32 r, bytes32 s) = vm.signP256(aliceKey, factory.deploymentHash(predicted, deadline));
-        if (uint256(s) > P256.N / 2) s = bytes32(P256.N - uint256(s));
+        vm.prank(address(entryPoint.senderCreator()));
         vm.expectPartialRevert(Core.InvalidKey.selector);
-        factory.createWithSig(list, 0, deadline, abi.encode(r, s));
+        factory.create4337(list, 0);
         assertEq(predicted.code.length, 0);
     }
 }

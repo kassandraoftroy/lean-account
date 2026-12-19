@@ -19,8 +19,9 @@ contract Bootloader {
     error FrameInstructionFailed();
 
     constructor(Core.Signer memory initial) {
-        (address implementation, address helper) = IUniversalAccountFactory(msg.sender).bootContext();
-        if (implementation != address(0)) {
+        IUniversalAccountFactory factory = IUniversalAccountFactory(msg.sender);
+        if (!factory.isFrameTransaction()) {
+            address implementation = factory.implementation4337();
             ERC1967Utils.upgradeToAndCall(implementation, abi.encodeCall(LeanAccountWith4337.initialize4337, (initial)));
             bytes memory proxy = type(ERC1967Proxy).runtimeCode;
             assembly ("memory-safe") {
@@ -28,6 +29,7 @@ contract Bootloader {
             }
         }
 
+        address helper = factory.frameHelper();
         bytes32 sender = _read(helper, abi.encodePacked(uint8(1), uint256(0x02)));
         require(sender == bytes32(uint256(uint160(address(this)))), WrongFrameSender());
         Claim memory claim = FrameClaims.resolve(initial.verifier, initial.key);

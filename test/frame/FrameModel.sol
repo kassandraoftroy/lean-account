@@ -14,7 +14,9 @@ contract FrameModel {
     uint256 constant APPROVE_EXECUTION = 2;
 
     uint256 transaction;
-    bool inTransaction;
+    // The test factory uses this getter to model a hypothetical isFrameTransaction().
+    // This introspection is our addition to the model. EIP-8141 does not provide it.
+    bool public inTransaction;
     address public sender;
     bytes32 public sigHash;
     mapping(bytes32 => bool) claims;

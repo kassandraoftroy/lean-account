@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
@@ -41,64 +42,28 @@ contract ERC6492Test is Setup {
         return keccak256(abi.encodePacked(hex"1901", domain, message));
     }
 
-    /// The checker relays a separate authorization to deploy the 4337 account.
-    function _wrap(LeanSphincsSigner.Key memory key, uint256 index, bytes memory proof)
-        private
-        view
-        returns (bytes memory)
-    {
-        Core.Signer memory list = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        uint256 deadline = block.timestamp + 1 days;
-        bytes32 digest = factory.deploymentHash(factory.getAddress(list, index), deadline);
-        bytes memory deployment = abi.encodeCall(factory.createWithSig, (list, index, deadline, key.sign(digest, 0)));
-        return abi.encodePacked(abi.encode(address(factory), deployment, proof), ERC6492_SUFFIX);
-    }
-
-    function test_counterfactualPqSignatureVerifiesThroughFactoryDeployment() public {
+    function test_checkerCannotDeployButCanVerifyOnceActivated() public {
         LeanSphincsSigner.Key memory key = _key("counterfactual");
-        Core.Signer memory list = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        address predicted = factory.getAddress(list, 0);
+        Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        PackedUserOperation memory op = _deployOp(initial, 0, "");
+        address predicted = op.sender;
         bytes32 digest = _messageHash(predicted, HASH);
         bytes memory proof = key.sign(digest, 0);
-        bytes memory wrapped = _wrap(key, 0, proof);
+        bytes memory deployment = abi.encodeCall(factory.create4337, (initial, 0));
+        bytes memory wrapped = abi.encodePacked(abi.encode(address(factory), deployment, proof), ERC6492_SUFFIX);
         ERC6492Checker checker = new ERC6492Checker();
 
+        // A message signature cannot select the proxy route for an unactivated account.
+        vm.expectRevert(UniversalAccountFactory.NotSenderCreator.selector);
+        checker.isValidSig(predicted, HASH, wrapped);
         assertEq(predicted.code.length, 0);
-        assertTrue(checker.isValidSig(predicted, HASH, wrapped));
-        assertGt(predicted.code.length, 0);
+
+        vm.deal(predicted, 1 ether);
+        op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
+        _handle(op);
         assertEq(LeanAccountWith4337(payable(predicted)).messageHash(HASH), digest);
         assertTrue(checker.isValidSig(predicted, HASH, wrapped));
         assertTrue(checker.isValidSig(predicted, HASH, proof));
-        assertEq(factory.createWithSig(list, 0, 0, ""), predicted);
-    }
-
-    function test_messageProofCannotAuthorizeDeployment() public {
-        LeanSphincsSigner.Key memory key = _key("counterfactual");
-        Core.Signer memory list = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        address predicted = factory.getAddress(list, 0);
-        bytes memory proof = key.sign(_messageHash(predicted, HASH), 0);
-        ERC6492Checker checker = new ERC6492Checker();
-
-        bytes memory deployment = abi.encodeCall(factory.createWithSig, (list, 0, block.timestamp + 1 days, proof));
-        bytes memory wrapped = abi.encodePacked(abi.encode(address(factory), deployment, proof), ERC6492_SUFFIX);
-        vm.expectRevert(UniversalAccountFactory.InvalidAuthorization.selector);
-        checker.isValidSig(predicted, HASH, wrapped);
-        assertEq(predicted.code.length, 0);
-    }
-
-    function test_counterfactualPqSignatureRejectsOtherNonceOrHash() public {
-        LeanSphincsSigner.Key memory key = _key("counterfactual");
-        Core.Signer memory list = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        address predicted = factory.getAddress(list, 0);
-        address elsewhere = factory.getAddress(list, 1);
-        bytes memory proof = key.sign(_messageHash(predicted, HASH), 0);
-        ERC6492Checker checker = new ERC6492Checker();
-
-        assertEq(elsewhere.code.length, 0);
-        assertFalse(checker.isValidSig(elsewhere, HASH, _wrap(key, 1, proof)));
-        assertGt(elsewhere.code.length, 0);
-        assertEq(predicted.code.length, 0);
-        assertFalse(checker.isValidSig(predicted, keccak256("other message"), _wrap(key, 0, proof)));
-        assertGt(predicted.code.length, 0);
+        assertFalse(checker.isValidSig(predicted, keccak256("other message"), wrapped));
     }
 }

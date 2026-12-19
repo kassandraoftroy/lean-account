@@ -12,14 +12,26 @@ import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {FrameModel, ModeledFrameHelper} from "./FrameModel.sol";
 import {FrameSetup} from "./FrameSetup.sol";
 
-/// Forge cannot install ef0101. Model only the code hash the protocol would deposit after
-/// the real constructor requests a delegation and returns empty runtime code.
-contract ModelFactory is UniversalAccountFactory {
+/// Invented for this sketch. Assume an always-available, storage-free transaction type query.
+/// Only the test harness needs to read a model to supply the answer.
+contract FrameContextFactory is UniversalAccountFactory {
     FrameModel immutable model;
 
     constructor(LeanAccountWith4337 wallet, address helper, FrameModel model_) UniversalAccountFactory(wallet, helper) {
         model = model_;
     }
+
+    function isFrameTransaction() public view override returns (bool) {
+        return model.inTransaction();
+    }
+}
+
+/// Forge cannot install ef0101. Model only the code hash the protocol would deposit after
+/// the real constructor requests a delegation and returns empty runtime code.
+contract ModelFactory is FrameContextFactory {
+    constructor(LeanAccountWith4337 wallet, address helper, FrameModel model_)
+        FrameContextFactory(wallet, helper, model_)
+    {}
 
     function _depositedCodeHash(address account) internal view override returns (bytes32) {
         require(account.code.length == 0, "initcode must return empty data");
@@ -81,7 +93,7 @@ contract NativeBootloaderTest is FrameSetup {
 
         assertTrue(vm.revertToState(beforeDeployment));
         vm.chainId(block.chainid + 1);
-        PackedUserOperation memory op = _deployOp(initial, 42, _singleCall(recipient, 1, ""), key);
+        PackedUserOperation memory op = _deployOp(initial, 42, _singleCall(recipient, 1, ""));
         assertEq(op.sender, predicted);
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
@@ -149,7 +161,7 @@ contract NativeBootloaderTest is FrameSetup {
     }
 
     function test_missingIndicatorRevertsEvenWhenHelperReportsSuccess() public {
-        UniversalAccountFactory real = new UniversalAccountFactory(implementation, frameHelper);
+        UniversalAccountFactory real = new FrameContextFactory(implementation, frameHelper, model);
         _modelInstructions();
         Core.Signer memory initial = _single();
         address sender = real.getAddress(initial, 0);
@@ -160,9 +172,28 @@ contract NativeBootloaderTest is FrameSetup {
         assertEq(sender.code.length, 0);
     }
 
+    function test_nativeRequiresFrameContextEvenFromFrameEntryPoint() public {
+        Core.Signer memory initial = _single();
+        vm.prank(FRAME_ENTRY_POINT);
+        vm.expectRevert(UniversalAccountFactory.NotFrameEntryPoint.selector);
+        factory.createNative(initial, 0);
+        assertEq(factory.getAddress(initial, 0).code.length, 0);
+    }
+
+    function test_frameCannotUseSenderCreatorToActivateAProxy() public {
+        Core.Signer memory initial = _single();
+        address sender = factory.getAddress(initial, 0);
+        _begin(sender);
+        vm.prank(address(entryPoint.senderCreator()));
+        vm.expectRevert(UniversalAccountFactory.Nested4337Deployment.selector);
+        factory.create4337(initial, 0);
+        assertEq(sender.code.length, 0);
+    }
+
     function test_noFrameInstructionsCannotDeployEvenFromEntryPointAddress() public {
         Core.Signer memory initial = _single();
         address sender = factory.getAddress(initial, 0);
+        _begin(sender);
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert();
         factory.createNative{gas: 1_000_000}(initial, 0);
