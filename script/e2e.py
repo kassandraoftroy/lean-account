@@ -15,6 +15,7 @@ lib/lean-sphincs/evm/sphincs.py (key generation can take several minutes).
     PRIVATE_KEY                a test key that funds the account and the handleOps sender
     UNIVERSAL_ACCOUNT_FACTORY  the UniversalAccountFactory address from Deploy.s.sol
     DEPLOYMENT_NONCE           optional uint256 account index for these keys (defaults to 0)
+    FIRST_WALLET               optional trusted portable implementation. Deploy, install it and stop.
     BUNDLER_URL                optional private bundler accepting the larger rotation UserOperation
     E2E_STATE                  optional file of keys, reusable across account indices
     RECIPIENT                  optional payment recipient (defaults to the address of PRIVATE_KEY)
@@ -128,8 +129,8 @@ class Account:
         """A signed user operation at the account's next nonce, as the tuple `cast` takes and as a bundler takes it."""
         nonce = int(call(self.entry_point, "getNonce(address,uint192)(uint256)", self.address, "0").split()[0])
         verification_gas = 499_999 if deploy or update else 400_000
-        pre_verification_gas = 750_000 if update else 450_000
-        call_gas = 30_000 if update else 150_000  # An update with empty callData skips execution.
+        pre_verification_gas = 750_000 if update and not deploy else 450_000
+        call_gas = 30_000 if call_data == "0x" else 150_000
         fields = dict(sender=self.address, nonce=hex(nonce), callData=call_data, callGasLimit=hex(call_gas),
                       verificationGasLimit=hex(verification_gas), preVerificationGas=hex(pre_verification_gas),
                       maxFeePerGas=hex(max_fee), maxPriorityFeePerGas=hex(priority_fee))
@@ -149,7 +150,8 @@ class Account:
         user_op_hash = call(self.entry_point, "getUserOpHash(%s)(bytes32)" % OP, packed("0x"))
         digest, prefix = user_op_hash, b"\x00"
         if update:
-            epoch = call(self.address, "updateNonce()(uint256)").split()[0]
+            # The counterfactual proxy starts with the initial signer and update nonce zero.
+            epoch = "0" if deploy else call(self.address, "updateNonce()(uint256)").split()[0]
             digest = call(self.implementation,
                           "validationUpdateHash(address,uint256,(address,bytes),bytes32,bytes)(bytes32)",
                           self.address, epoch, signer.record, user_op_hash, "0x" + update.hex())
@@ -217,11 +219,31 @@ def main():
     print("EntryPoint %s, bundler: %s" % (account.entry_point, "yes" if BUNDLER else "no"))
 
     current = account.active_signer()
+    target = os.environ.get("FIRST_WALLET")
+    if target:
+        if current is not None:
+            sys.exit("FIRST_WALLET requires an undeployed account")
+        target = cast("to-check-sum-address", target)
+        if target.lower() == account.implementation.lower():
+            sys.exit("the factory already installs this wallet by default")
+        check = "checkSigner((address,bytes))(bytes32)"
+        if call(target, check, account.initial.record) != call(account.implementation, check, account.initial.record):
+            sys.exit("incompatible signer storage")
 
     balance = int(cast("balance", account.address, "--rpc-url", RPC))
     if balance < 2 * 10**15:
         cast("send", account.address, "--value", "3000000000000000", "--private-key", FUNDER_KEY, "--rpc-url", RPC)
         print("funded with 0.003 ether")
+
+    if target:
+        # A portable wallet may have its own execution and rotation interfaces.
+        send(account, account.initial, "deploy and install " + target, "0x",
+             update=bytes.fromhex(target[2:]), deploy=True)
+        installed = cast("implementation", account.address, "--rpc-url", RPC)
+        if installed.lower() != target.lower():
+            sys.exit("unexpected ERC-1967 implementation after deployment")
+        print("installed %s at %s" % (target, account.address))
+        return
 
     recipient = os.environ.get("RECIPIENT") or funder
     calls = cast("abi-encode", "batch((address,uint256,bytes)[])", "[(%s,100000000000000,0x)]" % recipient)

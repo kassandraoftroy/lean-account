@@ -16,7 +16,9 @@ to activate it on each chain. A single leanSPHINCS key can take either path.
                  │                 │
            Native default     ERC-1967 proxy
            one claim key      LeanAccountWith4337
-                              one signer
+                                     │
+                              optional signed migration
+                              to another portable wallet
 ```
 
 [`Bootloader.sol`](src/Bootloader.sol) runs once. On the native path the protocol supplies the
@@ -55,6 +57,10 @@ The factory and constructor observe the same transaction type. No route argument
 factory storage is needed. The factory checks the caller for each route. An ordinary call cannot
 choose the proxy, and the factory rejects ERC-4337 deployment nested in a Frame transaction.
 The first authorized deployment fixes the choice on that chain.
+
+The ERC-4337 proxy starts with `LeanAccountWith4337`. The owner can keep it or select another
+compatible wallet [in the first UserOperation](#choosing-another-wallet-on-first-use).
+The choice of destination never enters the CREATE2 inputs.
 
 **Before funding the address**, check the adapter code and public key on every intended chain.
 `getAddress` checks verifier presence and a nonempty key. Also call `implementation4337.checkSigner(initial)`
@@ -101,6 +107,28 @@ bytes with a verification gas limit of 499,999. Different call data or sponsorsh
 the limit. The factory uses no storage or timestamp, so its routing needs no factory stake under
 the [storage rules](https://eips.ethereum.org/EIPS/eip-7562#storage-rules). These are local
 `handleOps` tests. Public bundler acceptance remains untested.
+
+### Choosing another wallet on first use
+
+The factory pins the implementation that authenticates the first UserOperation. Letting a
+caller choose this validator would let untrusted code approve its own installation. The owner
+chooses the **destination** by signing a [validation update](#validation-updates-on-erc-4337).
+This keeps the same factory, predicted account address and signer.
+
+1. Use the same `create4337` call in `initCode`. Leave `callData` empty to install only,
+   or encode a call the destination accepts from this EntryPoint.
+2. Set `update = abi.encodePacked(address(destination))`. The proxy has no code yet, so call
+   `validationUpdateHash(op.sender, 0, initial, entryPoint.getUserOpHash(op), update)` on
+   the factory's pinned `LeanAccountWith4337` implementation. Sign that digest once and use
+   the `BL01` signature encoding below.
+3. During validation, the proxy verifies the signature and switches to the destination.
+   The destination handles the first action. If that action reverts, the migration can persist.
+
+The destination must accept the [shared signer layout](#wallets-and-portability) and work
+immediately without setup. Executing a first action also requires `supportsExecution4337`.
+The [first-use test](test/Validation4337.t.sol) installs an independent
+[payment wallet](test/utils/PaymentWallet.sol), calls its own `pay` method and verifies
+that a substituted destination invalidates the signature.
 
 ### First Frame transaction
 
@@ -455,6 +483,12 @@ predicted account, deploys and pays in one UserOperation, rotates to a fresh lea
 sends a payment with it. It submits directly to `handleOps` by default and can try a compatible
 private `BUNDLER_URL` first. It sends real transactions and stores test keys in `script/.e2e.json`
 or `E2E_STATE`. Use a disposable environment. Keep old key files separate.
+
+For an undeployed address, set `FIRST_WALLET` to a trusted, already deployed portable implementation
+to try the signed installation. The script checks signer compatibility before funding, installs the
+wallet in the first UserOperation, verifies the ERC-1967 implementation slot and stops. It skips
+the payment and rotation demo because other wallets may have different execution interfaces.
+Review the destination code before signing. It will control the account.
 
 ## License
 

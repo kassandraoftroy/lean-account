@@ -8,6 +8,7 @@ import {Execution} from "@openzeppelin/contracts/interfaces/draft-IERC7579.sol";
 import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
+import {PaymentWallet} from "./utils/PaymentWallet.sol";
 import {Setup} from "./utils/Setup.sol";
 
 contract Validation4337Test is Setup {
@@ -58,6 +59,47 @@ contract Validation4337Test is Setup {
         assertEq(
             implementation.validationUpdateHash(sender, 1, initial, hash, update), vm.eip712HashTypedData(typedData)
         );
+    }
+
+    function test_firstUserOpBindsDeploymentMigrationAndPaymentWithOnePqSignature() public {
+        LeanSphincsSigner.Key memory key = _key("first migration");
+        Core.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        address predicted = factory.getAddress(initial, 7);
+        PaymentWallet target = new PaymentWallet(entryPoint);
+        bytes memory payment = abi.encodeCall(target.pay, (recipient, 1 ether));
+        PackedUserOperation memory op = _deployOp(initial, 7, payment);
+        assertEq(op.sender, predicted);
+        vm.deal(predicted, 4 ether);
+        bytes memory update = abi.encodePacked(address(target));
+        // The proxy does not exist yet. Compute its digest on the factory's pinned implementation.
+        bytes32 digest =
+            implementation.validationUpdateHash(op.sender, 0, initial, entryPoint.getUserOpHash(op), update);
+        bytes memory proof = key.sign(digest, 0);
+
+        op.signature = _updateSignature(abi.encodePacked(address(implementation)), proof);
+        _expectFailedOp("AA24 signature error");
+        _handle(op);
+        assertEq(op.sender.code.length, 0);
+        assertEq(op.sender.balance, 4 ether);
+        assertEq(entryPoint.getNonce(op.sender, 0), 0);
+        assertEq(recipient.balance, 0);
+
+        op.signature = _updateSignature(update, proof);
+        assertLe(abi.encode(op).length, 8192);
+        emit log_named_uint("PQ deployment, migration and payment bytes", abi.encode(op).length);
+        _handle(op);
+        PaymentWallet account = PaymentWallet(payable(predicted));
+        assertEq(account.implementation(), address(target));
+        assertEq(account.updateNonce(), 1);
+        assertEq(entryPoint.getNonce(op.sender, 0), 1);
+        _assertSigner(account, initial);
+        assertEq(recipient.balance, 1 ether);
+
+        // The destination now verifies its own raw signature without Lean's mode prefix.
+        op = _op(predicted, "", payment);
+        op.signature = key.sign(entryPoint.getUserOpHash(op), 0);
+        _handle(op);
+        assertEq(recipient.balance, 2 ether);
     }
 
     function test_secondMigrationCannotRedirectPendingPayment() public {
