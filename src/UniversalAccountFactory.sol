@@ -45,7 +45,7 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         return false;
     }
 
-    /// @dev Only SenderCreator can deploy. EntryPoint then validates the signature covering
+    /// @dev Only SenderCreator can use this path. EntryPoint then validates the signature covering
     ///      initCode and the first action. Failed validation rolls back creation.
     function create4337(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address account) {
         require(!isFrameTransaction(), Nested4337Deployment());
@@ -55,13 +55,26 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         require(account.codehash == keccak256(type(ERC1967Proxy).runtimeCode), UnexpectedAccountCode());
     }
 
+    /// @dev Both Frame routes use identical initcode. The constructor reads the signed selector.
+    function createProxyWithFrame(Core.Signer calldata initial, uint256 deploymentNonce)
+        external
+        returns (address account)
+    {
+        account = _deployFromFrame(initial, deploymentNonce);
+        require(account.codehash == keccak256(type(ERC1967Proxy).runtimeCode), UnexpectedAccountCode());
+    }
+
     function createNative(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address account) {
-        require(msg.sender == address(0xaa) && isFrameTransaction(), NotFrameEntryPoint());
-        account = _deploy(initial, deploymentNonce);
+        account = _deployFromFrame(initial, deploymentNonce);
         // EIP-7851 deposits the indicator at creation, before CREATE2 returns.
         require(
             _depositedCodeHash(account) == keccak256(abi.encodePacked(hex"ef0101", DEFAULT_ACCOUNT)), WrongDelegation()
         );
+    }
+
+    function _deployFromFrame(Core.Signer calldata initial, uint256 deploymentNonce) private returns (address) {
+        require(msg.sender == address(0xaa) && isFrameTransaction(), NotFrameEntryPoint());
+        return _deploy(initial, deploymentNonce);
     }
 
     function _depositedCodeHash(address account) internal view virtual returns (bytes32) {

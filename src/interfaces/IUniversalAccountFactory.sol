@@ -11,7 +11,10 @@ interface IUniversalAccountFactory {
     /// @notice DEFAULT deploy frame only. Requires a transaction proof for the single initial key.
     function createNative(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address);
 
-    /// @notice Only the pinned EntryPoint's SenderCreator may initiate a proxy deployment.
+    /// @notice DEFAULT deploy frame selecting the same proxy as create4337.
+    function createProxyWithFrame(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address);
+
+    /// @notice UserOperation deployment, restricted to the pinned EntryPoint's SenderCreator.
     function create4337(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address);
 
     /// @dev Assumed transaction context, available inside CREATE2 as well as at the factory.

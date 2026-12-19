@@ -3,23 +3,14 @@
 > [!IMPORTANT]
 > **WARNING: REPO IS EXPERIMENTAL AND UNDER ACTIVE DEVELOPMENT. NOT SECURE. EXPECT BREAKING CHANGES.**
 
-A wallet predicts one address from the initial credential and an index. The owner chooses how
-to activate it on each chain. A single leanSPHINCS key can take either path.
+A wallet predicts one address from the initial credential and an index. With one leanSPHINCS
+key, the owner chooses the initial account on each chain by signing one of three factory calls.
 
-```text
-                UniversalAccountFactory
-                          │
-                 CREATE2 Bootloader
-                isFrameTransaction()
-                 ┌── yes ─┴─ no ───┐
-          Frames transaction    ERC-4337 UserOperation
-                 │                 │
-           Native default     ERC-1967 proxy
-           one claim key      LeanAccountWith4337
-                                     │
-                              optional signed migration
-                              to another portable wallet
-```
+| Signed transport | Factory call | Initial account |
+| --- | --- | --- |
+| Frame transaction | `createNative` | Protocol default account |
+| Frame transaction | `createProxyWithFrame` | `LeanAccountWith4337` behind an ERC-1967 proxy |
+| ERC-4337 UserOperation | `create4337` | The same `LeanAccountWith4337` proxy |
 
 [`Bootloader.sol`](src/Bootloader.sol) runs once. On the native path the protocol supplies the
 account behavior. On the proxy path [`LeanAccountWith4337`](src/LeanAccountWith4337.sol)
@@ -34,7 +25,7 @@ separate keystore contract.
 > A new opcode on Frames chains alone would leave the opcode undefined on older chains.
 > The same creation code needs a safe way to obtain false there too.
 > The [factory](src/UniversalAccountFactory.sol) currently returns false, so **only ERC-4337
-> creation works with this build**. The [native deployment tests](test/frame/Bootloader.t.sol)
+> creation works with this build**. The [Frame deployment tests](test/frame/Bootloader.t.sol)
 > supply the hypothetical flag from the model. A deployed factory will not gain this feature
 > automatically when a chain activates Frames.
 
@@ -51,12 +42,12 @@ bytes memory creation = abi.encodePacked(type(Bootloader).creationCode, abi.enco
 address account = Create2.computeAddress(bytes32(deploymentNonce), keccak256(creation), address(factory));
 ```
 
-Both paths use **identical creation bytes**. The factory and adapter addresses, key encoding
+All three routes use **identical creation bytes**. The factory and adapter addresses, key encoding
 and index must match across chains. The factory pins the helper and one ERC-4337 implementation address.
-The factory and constructor observe the same transaction type. No route argument or temporary
-factory storage is needed. The factory checks the caller for each route. An ordinary call cannot
-choose the proxy, and the factory rejects ERC-4337 deployment nested in a Frame transaction.
-The first authorized deployment fixes the choice on that chain.
+The signed factory call selects the route. The choice never enters the constructor arguments
+or factory storage. Only the Frame entry point can call the two Frame methods. Only SenderCreator
+can call `create4337`, outside a Frame transaction. The first authorized deployment fixes the
+choice of native account or proxy on that chain.
 
 The ERC-4337 proxy starts with `LeanAccountWith4337`. The owner can keep it or select another
 compatible wallet [in the first UserOperation](#choosing-another-wallet-on-first-use).
@@ -66,7 +57,7 @@ The choice of destination never enters the CREATE2 inputs.
 `getAddress` checks verifier presence and a nonempty key. Also call `implementation4337.checkSigner(initial)`
 on the programmable path. For native activation check the claim mapping and proof scheme on that chain.
 
-**Address change.** The new factory and Bootloader bytecode change prior predictions. Keep the
+**Address change.** The updated helper, factory and Bootloader bytecode change prior predictions. Keep the
 original factory and derivation for old addresses. An existing proxy cannot become a native default
 account under [EIP-7851](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate). It can use Frames
 directly on compatible chains.
@@ -132,28 +123,33 @@ that a substituted destination invalidates the signature.
 
 ### First Frame transaction
 
-This path targets the proposed [default account](https://github.com/ethereum/EIPs/pull/12975),
-[creation-time delegation](https://github.com/ethereum/EIPs/pull/12947) and, for the current 40-byte
-leanSPHINCS key, [the updated verifier](https://github.com/ethereum/EIPs/pull/12932). Check all of
-these on the target chain before signing. The delegation address alone cannot establish compatibility.
+The wallet signs the chosen factory method in the `DEFAULT` deployment frame. Both routes use
+the same proof for deployment and verification.
 
-```text
-PROOF    transaction proof under the single credential
-DEFAULT  factory.createNative(initial, deploymentNonce)
-VERIFY   predicted sender, empty data, native approval of execution and payment
-SENDER   first application call
-```
+| Frame | Protocol default | Programmable proxy |
+| --- | --- | --- |
+| `PROOF` | Transaction proof | Transaction proof |
+| `DEFAULT` | `factory.createNative(initial, index)` | `factory.createProxyWithFrame(initial, index)` |
+| `VERIFY` | Predicted sender, empty data | Predicted sender, `verifyFrame()` |
+| `SENDER` | First action | First action |
 
-The factory requires the Frame entry point. The constructor checks that the transaction sender is
-the predicted account and queries `HASCLAIM` for its resolved key. It uses that same proof for
-activation that the protocol will check during VERIFY. The constructor writes the draft's
-`verifier || keyLength || key` row at `KEY_SLOT`, calls `SETSELFDELEGATE(0x8141)` through the
-helper and returns empty data. Creation must deposit exactly `0xef0101 || DEFAULT_ACCOUNT`.
-Use the programmable wallet for ERC-1271, receiver hooks or ERC-4337.
+The constructor checks the predicted sender and `HASCLAIM` for the initial key. It reads the
+current frame index with `TXPARAM(0x0a)` and the signed factory selector with
+[`FRAMEDATALOAD`](https://eips.ethereum.org/EIPS/eip-8141#framedataload-instruction-0xb1).
+This works inside CREATE2. It still needs the hypothetical `isFrameTransaction()` check before
+any Frame instruction can run. Unknown selectors and failed deployments revert.
 
-The [default-account draft](https://github.com/lightclient/EIPs/blob/441aaabadc22f18811908b9c446d4301a32e3927/EIPS/eip-8141.md#account-key)
-and the 40-byte leanSPHINCS proposal are modeled together with the hypothetical context flag.
-Native validation and public propagation still need client testing.
+- **Protocol default.** The constructor writes the [proposed key row](https://github.com/ethereum/EIPs/pull/12975),
+  calls `SETSELFDELEGATE(0x8141)` through the helper and returns empty data.
+  [Creation-time delegation](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate) must deposit
+  exactly `0xef0101 || DEFAULT_ACCOUNT`.
+- **Programmable proxy.** The constructor runs the same initializer as the UserOperation route.
+  The pinned implementation and compatible EVM verifier must be deployed. The proxy can use
+  ERC-1271, receiver hooks and both transports. No UserOperation or bundler is involved in this
+  Frame deployment.
+
+Both examples model the [40-byte leanSPHINCS proposal](https://github.com/ethereum/EIPs/pull/12932)
+and the hypothetical context flag. Frame validation and public propagation still need client testing.
 
 Native rotation and exit use the protocol's set-key and set-delegate operations. Pair
 delegation to wallet code with compatible initialization in an atomic batch.
@@ -436,8 +432,8 @@ only and derives different keys from upstream for the same seed.
 [`test/LeanAccount.t.sol`](test/LeanAccount.t.sol) exercises ERC-4337 against EntryPoint v0.9.
 [Deployment tests](test/AccountBootloader.t.sol) check self-funding, sponsorship, failed validation
 and reverted execution. [Storage tests](test/frame/AccountKey.t.sol) cover key encoding, rotation
-and stale state left by an earlier delegation. [Native boot tests](test/frame/Bootloader.t.sol)
-check the same address and key on two simulated chains and model the deposited code hash.
+and stale state left by an earlier delegation. [Frame deployment tests](test/frame/Bootloader.t.sol)
+check the same address and key across all three routes and model the deposited delegation indicator.
 [ERC-1271 tests](test/ERC1271.t.sol) reuse a PQ signature inline and as a native claim.
 
 [`test/frame`](test/frame) models the Frame instructions, proof verification, approvals and delegated execution.

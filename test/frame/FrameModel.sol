@@ -28,6 +28,7 @@ contract FrameModel {
 
     uint256 verifyIndex;
     uint256 currentIndex;
+    bytes32 deployWord;
     address previousTarget;
     uint256 previousStatus;
 
@@ -39,6 +40,8 @@ contract FrameModel {
     function begin(address sender_, bytes32 sigHash_) external {
         transaction++;
         verifyIndex = 0;
+        currentIndex = 0;
+        deployWord = 0;
         previousTarget = address(0);
         previousStatus = 0;
         (sender, sigHash) = (sender_, sigHash_);
@@ -87,6 +90,12 @@ contract FrameModel {
         verifyIndex++;
     }
 
+    /// The deployment is the first non-proof frame here. Only its first word is queried.
+    function deployFrame(bytes calldata data) external {
+        currentIndex = verifyIndex++;
+        deployWord = bytes32(data);
+    }
+
     /// Place the guard after VERIFY and an update, reporting that update's target and outcome.
     function beginGuard(address target, bool updated) external {
         currentIndex = verifyIndex + 2;
@@ -108,6 +117,8 @@ contract FrameModel {
             return claims[keccak256(abi.encode(transaction, param, input[33:]))] ? bytes32(uint256(1)) : bytes32(0);
         }
         uint256 index = uint256(bytes32(input[33:65]));
+        // FRAMEDATALOAD at byte zero in the current DEFAULT deployment frame.
+        if (op == 6 && index == currentIndex && index + 1 == verifyIndex && param == 0) return deployWord;
         if (op == 2 && index == verifyIndex && param == 6) return bytes32(allowedScope);
         if (op == 2 && index + 1 == currentIndex) {
             if (param == 0) return bytes32(uint256(uint160(previousTarget)));

@@ -111,6 +111,8 @@ contract GenericBootloaderTest is Setup {
         factory.create4337(initial, 0);
         vm.expectRevert(UniversalAccountFactory.NotFrameEntryPoint.selector);
         factory.createNative(initial, 0);
+        vm.expectRevert(UniversalAccountFactory.NotFrameEntryPoint.selector);
+        factory.createProxyWithFrame(initial, 0);
         assertEq(predicted.code.length, 0);
     }
 
