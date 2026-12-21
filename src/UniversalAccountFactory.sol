@@ -12,8 +12,6 @@ import {IVerifier} from "./interfaces/IVerifier.sol";
 /// @dev Every proxy starts on LeanAccount. The ordered signers and wallet-selected index determine the salt.
 ///      The signers can choose any compatible destination without changing the address.
 contract UniversalAccountFactory is IUniversalAccountFactory {
-    uint256 private constant OPTIONAL_KEY_CHECK_GAS = 30_000;
-
     LeanAccount public immutable initialImplementation;
     bytes32 private immutable PROXY_HASH;
 
@@ -27,8 +25,9 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
     }
 
     function getAddress(Core.Signer[] calldata initial, uint256 deploymentNonce) external view returns (address) {
+        bytes32 salt = _salt(initial, deploymentNonce);
         _checkOptionalKeys(initial);
-        return Create2.computeAddress(_salt(initial, deploymentNonce), PROXY_HASH);
+        return Create2.computeAddress(salt, PROXY_HASH);
     }
 
     /// @notice DEFAULT deploy frame. Write only the ERC-1967 implementation slot before fee approval.
@@ -84,14 +83,14 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         LeanAccount(payable(account)).initializeProxy(initial, deploymentNonce);
     }
 
-    /// @dev `isKey` is an optional extension. Reject only a successful, 32-byte zero response and bound the call
-    ///      so a verifier that reverts or consumes all forwarded gas cannot block generic address prediction.
+    /// @dev `isKey` is an optional extension. Reject only a successful, 32-byte zero response. Forward the
+    ///      caller-supplied gas so a fork repricing does not silently disable the probe. Missing methods, reverts
+    ///      and malformed responses are ignored so plain ERC-7913 verifiers remain supported.
     function _checkOptionalKeys(Core.Signer[] calldata initial) private view {
         for (uint256 i; i < initial.length; ++i) {
             Core.Signer calldata signer = initial[i];
-            (bool ok, bytes memory answer) = address(signer.verifier).staticcall{gas: OPTIONAL_KEY_CHECK_GAS}(
-                abi.encodeCall(IVerifier.isKey, (signer.key))
-            );
+            (bool ok, bytes memory answer) =
+                address(signer.verifier).staticcall(abi.encodeCall(IVerifier.isKey, (signer.key)));
             if (!ok || answer.length != 32) continue;
             uint256 value;
             assembly ("memory-safe") {

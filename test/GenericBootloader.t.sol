@@ -55,6 +55,11 @@ contract OptionalKeyCheckResponse {
         if (MODE == 0) revert();
         if (MODE == 1) return hex"00";
         if (MODE == 2) return abi.encode(uint256(2));
+        if (MODE == 3) {
+            uint256 stop = gasleft() - 40_000;
+            while (gasleft() > stop) {}
+            return abi.encode(true);
+        }
         assembly ("memory-safe") {
             for {} 1 {} {}
         }
@@ -269,7 +274,7 @@ contract GenericBootloaderTest is Setup {
         assertEq(factory.getAddress(list, 0), _expectedAddress(list, 0));
     }
 
-    function test_optionalKeyCheckIgnoresRevertsMalformedResponsesAndGasExhaustion() public {
+    function test_optionalKeyCheckIgnoresRevertsAndMalformedResponsesWithoutFixedGasCap() public {
         Core.Signer[] memory list = new Core.Signer[](1);
         for (uint256 mode; mode < 4; ++mode) {
             list[0] = _signer(IVerifier(address(new OptionalKeyCheckResponse(mode))), "a key");

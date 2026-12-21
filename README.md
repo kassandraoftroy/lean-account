@@ -71,8 +71,9 @@ ABI and derivation for addresses predicted with a previous version, including pr
 Build `initial` from unique `(verifier, key)` pairs.
 [`factory.getAddress(initial, deploymentNonce)`](src/interfaces/IUniversalAccountFactory.sol) checks for deployed
 verifier code, nonempty keys, a nonempty list and exact duplicate records. It also calls the optional `isKey`
-extension with bounded gas and rejects an explicit `false`. Missing methods, reverts and malformed responses are
-ignored so plain ERC-7913 verifiers remain supported.
+extension with caller-supplied gas and rejects an explicit `false`. Missing methods, reverts and malformed
+responses are ignored so plain ERC-7913 verifiers remain supported. Supply enough gas for the probe and address
+calculation. No fixed probe cap is used because fork repricing must not silently disable the safety check.
 
 Before sending funds, check the actual verifier code, key encoding and the intended wallet's
 `checkSigners(initial)`. A key accepted by its verifier may still be incompatible with the wallet. For native
