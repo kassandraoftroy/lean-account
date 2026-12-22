@@ -17,9 +17,9 @@ import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Recei
 import {IERC1155Receiver} from "@openzeppelin/contracts/token/ERC1155/IERC1155Receiver.sol";
 
 import {IVerifier} from "../src/interfaces/IVerifier.sol";
-import {PACE_KEYSTORE, PACE_STORAGE} from "../src/libraries/AccountKey.sol";
-import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
-import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
+import {KEY_SLOT} from "../src/libraries/AccountKey.sol";
+import {LeanAccount} from "../src/LeanAccount.sol";
+import {IPortableAccountCore, SIGNER_STORAGE} from "../src/interfaces/IPortableAccountCore.sol";
 import {IFrameVerifier} from "../src/interfaces/IFrameVerifier.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Counter, Setup} from "./utils/Setup.sol";
@@ -38,7 +38,7 @@ contract RevertingVerifier is IVerifier, IFrameVerifier {
     }
 }
 
-/// LeanAccountWith4337 under the EntryPoint v0.9. The user operations are signed in the test: ECDSA by
+/// LeanAccount under the EntryPoint v0.9. The user operations are signed in the test: ECDSA by
 /// the cheatcode, leanSphincs by test/utils/LeanSphincsSigner.sol.
 contract LeanAccountTest is Setup {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
@@ -86,7 +86,7 @@ contract LeanAccountTest is Setup {
         IPortableAccountCore.Signer memory signer = _signer(ecdsaVerifier, abi.encodePacked(alice));
         IPortableAccountCore.Signer memory mallory =
             _leanSphincsSigner(bytes20(keccak256("m")), bytes20(keccak256("m")));
-        LeanAccountWith4337 account = _create(signer);
+        LeanAccount account = _create(signer);
 
         vm.expectRevert(IPortableAccountCore.AlreadyInitialized.selector);
         account.initialize4337(mallory);
@@ -100,11 +100,11 @@ contract LeanAccountTest is Setup {
         assertEq(address(implementation.signer().verifier), address(0));
         assertEq(implementation.signer().key.length, 0);
 
-        LeanAccountWith4337 bare = LeanAccountWith4337(payable(address(new ERC1967Proxy(address(implementation), ""))));
-        vm.expectRevert(LeanAccountWith4337.NotInitializer.selector);
+        LeanAccount bare = LeanAccount(payable(address(new ERC1967Proxy(address(implementation), ""))));
+        vm.expectRevert(LeanAccount.NotInitializer.selector);
         bare.initialize4337(mallory);
         vm.prank(address(factory));
-        vm.expectRevert(LeanAccountWith4337.NotInitializer.selector);
+        vm.expectRevert(LeanAccount.NotInitializer.selector);
         bare.initialize4337(mallory);
     }
 
@@ -112,7 +112,7 @@ contract LeanAccountTest is Setup {
 
     function test_handleOps_erc7821SingleAndMultipleCalls() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
 
         PackedUserOperation memory op =
             _op(address(account), "", _singleCall(address(counter), 0, abi.encodeCall(Counter.increment, ())));
@@ -163,7 +163,7 @@ contract LeanAccountTest is Setup {
     }
 
     function test_erc7821BubblesFailureAndRollsBackEarlierCalls() public {
-        LeanAccountWith4337 account = _aliceAccount(_key("alice"));
+        LeanAccount account = _aliceAccount(_key("alice"));
         Execution[] memory calls = new Execution[](2);
         calls[0] = Execution(recipient, 1 ether, "");
         IPortableAccountCore.Signer memory empty;
@@ -176,7 +176,7 @@ contract LeanAccountTest is Setup {
 
     function test_handleOps_requiresOneTaggedProofFromTheCurrentKey() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         PackedUserOperation memory op = _pay(account, 1 ether);
         bytes32 hash = entryPoint.getUserOpHash(op);
         bytes memory pq = key.sign(hash, 0);
@@ -204,7 +204,7 @@ contract LeanAccountTest is Setup {
 
     function test_validateUserOp_dummyProofRunsTheVerifier() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         PackedUserOperation memory op = _pay(account, 1 ether);
         bytes memory pq = _dummyLeanSphincsSignature();
         op.signature = _pack(pq);
@@ -220,7 +220,7 @@ contract LeanAccountTest is Setup {
 
     function test_validateUserOp_revertingVerifierFailsValidation() public {
         IPortableAccountCore.Signer memory signer = _signer(new RevertingVerifier(), abi.encode(uint256(1)));
-        LeanAccountWith4337 account = _create(signer);
+        LeanAccount account = _create(signer);
         bytes32 hash = keccak256("estimate");
         vm.expectCall(
             address(signer.verifier), abi.encodeCall(IERC7913SignatureVerifier.verify, (signer.key, hash, hex"01")), 1
@@ -229,7 +229,7 @@ contract LeanAccountTest is Setup {
     }
 
     function test_validateUserOp_requiresExactERC7913MagicAndRejectsLegacyBool() public {
-        LeanAccountWith4337 account = _create(_signer(ecdsaVerifier, abi.encodePacked(alice)));
+        LeanAccount account = _create(_signer(ecdsaVerifier, abi.encodePacked(alice)));
         bytes32 hash = keccak256("an operation");
         bytes memory signature = _pack(_ecdsa(aliceKey, hash));
         assertEq(_validate(account, hash, signature), SIG_VALIDATION_SUCCESS);
@@ -251,7 +251,7 @@ contract LeanAccountTest is Setup {
 
     function test_handleOps_refusesAChangedOperation() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         PackedUserOperation memory op = _pay(account, 1 ether);
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         op.callData = _singleCall(recipient, 2 ether, "");
@@ -261,7 +261,7 @@ contract LeanAccountTest is Setup {
 
     function test_handleOps_refusesAReplay() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         PackedUserOperation memory op = _pay(account, 1 ether);
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
@@ -273,7 +273,7 @@ contract LeanAccountTest is Setup {
     /// Signatures are of one account on one EntryPoint: the same operation has another hash under another.
     function test_handleOps_refusesSignaturesMadeForAnotherEntryPoint() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         EntryPoint other = new EntryPoint();
         PackedUserOperation memory op = _pay(account, 1 ether);
         assertNotEq(other.getUserOpHash(op), entryPoint.getUserOpHash(op));
@@ -285,7 +285,7 @@ contract LeanAccountTest is Setup {
     // ------------------------------------------------------------------ changing the signer
 
     function test_rotateEcdsaToLeanSphincs() public {
-        LeanAccountWith4337 account = _create(_signer(ecdsaVerifier, abi.encodePacked(alice)));
+        LeanAccount account = _create(_signer(ecdsaVerifier, abi.encodePacked(alice)));
         LeanSphincsSigner.Key memory key = _key("alice");
         IPortableAccountCore.Signer memory next = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         bytes memory proof = key.sign(account.setSignerHash(next), 0);
@@ -308,7 +308,7 @@ contract LeanAccountTest is Setup {
     function test_setSigner4337_rotatesTheLeanSphincsKey() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         LeanSphincsSigner.Key memory next = _key("alice, second key");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         IPortableAccountCore.Signer memory signer = _leanSphincsSigner(next.pkSeed, next.pkRoot);
         bytes memory proof = next.sign(account.setSignerHash(signer), 0);
         PackedUserOperation memory op = _selfOp(account, abi.encodeCall(account.setSigner4337, (signer, proof)));
@@ -330,7 +330,7 @@ contract LeanAccountTest is Setup {
 
     function test_onlyTheAccountChangesItsSigner() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         IPortableAccountCore.Signer memory next = _signer(ecdsaVerifier, abi.encodePacked(alice));
         bytes memory proof = _ecdsa(aliceKey, account.setSignerHash(next));
         address[3] memory callers = [address(this), address(factory), alice];
@@ -344,19 +344,19 @@ contract LeanAccountTest is Setup {
 
     function test_setSigner4337_requiresProofFromTheProposedKey() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
-        LeanAccountWith4337 other = _aliceAccount(_key("another account"));
+        LeanAccount account = _aliceAccount(key);
+        LeanAccount other = _aliceAccount(_key("another account"));
         (address guardian, uint256 guardianKey) = makeAddrAndKey("guardian");
         IPortableAccountCore.Signer memory next = _signer(ecdsaVerifier, abi.encodePacked(guardian));
         bytes32 digest = account.setSignerHash(next);
         bytes memory wrongKey = _ecdsa(aliceKey, digest);
         bytes memory wrongAccount = _ecdsa(guardianKey, other.setSignerHash(next));
         vm.startPrank(address(account));
-        vm.expectRevert(LeanAccountWith4337.InvalidProof.selector);
+        vm.expectRevert(LeanAccount.InvalidProof.selector);
         account.setSigner4337(next, "");
-        vm.expectRevert(LeanAccountWith4337.InvalidProof.selector);
+        vm.expectRevert(LeanAccount.InvalidProof.selector);
         account.setSigner4337(next, wrongKey);
-        vm.expectRevert(LeanAccountWith4337.InvalidProof.selector);
+        vm.expectRevert(LeanAccount.InvalidProof.selector);
         account.setSigner4337(next, wrongAccount);
         vm.stopPrank();
         _assertSigner(account, _leanSphincsSigner(key.pkSeed, key.pkRoot));
@@ -368,7 +368,7 @@ contract LeanAccountTest is Setup {
 
     function test_setSigner4337_refusesAnEmptySigner() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         IPortableAccountCore.Signer memory empty;
         vm.prank(address(account));
         vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.NotAVerifier.selector, address(0)));
@@ -379,7 +379,7 @@ contract LeanAccountTest is Setup {
     function test_setSignerHash_matchesWalletTypedData() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         IPortableAccountCore.Signer memory signer = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        LeanAccountWith4337 account = _create(signer);
+        LeanAccount account = _create(signer);
         string memory typedData = string.concat(
             '{"types":{"EIP712Domain":[{"name":"name","type":"string"},{"name":"version","type":"string"},',
             '{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],',
@@ -399,8 +399,8 @@ contract LeanAccountTest is Setup {
     }
 
     function test_setSignerHash_bindsTheAccountChainVerifierAndKey() public {
-        LeanAccountWith4337 account = _aliceAccount(_key("alice"));
-        LeanAccountWith4337 other = _aliceAccount(_key("another account"));
+        LeanAccount account = _aliceAccount(_key("alice"));
+        LeanAccount other = _aliceAccount(_key("another account"));
         IPortableAccountCore.Signer memory signer = _signer(ecdsaVerifier, abi.encodePacked(alice));
         bytes32 digest = account.setSignerHash(signer);
         assertNotEq(digest, other.setSignerHash(signer), "another account");
@@ -415,11 +415,11 @@ contract LeanAccountTest is Setup {
     /// The proxy retains its signing key when it moves to an implementation with a different EntryPoint.
     function test_upgrade() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         IPortableAccountCore.Signer memory signer = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        // other code: LeanAccountWith4337 again, of another EntryPoint
+        // other code: LeanAccount again, of another EntryPoint
         EntryPoint otherEntryPoint = new EntryPoint();
-        LeanAccountWith4337 other = new LeanAccountWith4337(otherEntryPoint, frameHelper);
+        LeanAccount other = new LeanAccount(otherEntryPoint, frameHelper);
 
         PackedUserOperation memory op =
             _selfOp(account, abi.encodeCall(IPortableAccountCore.migrate, (address(other), "")));
@@ -443,8 +443,8 @@ contract LeanAccountTest is Setup {
     /// Only an authorized call can migrate to a compatible implementation.
     function test_upgrade_refusesOthersAndWhatIsNotAnImplementation() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
-        LeanAccountWith4337 other = new LeanAccountWith4337(entryPoint, frameHelper);
+        LeanAccount account = _aliceAccount(key);
+        LeanAccount other = new LeanAccount(entryPoint, frameHelper);
 
         address[3] memory callers = [address(this), address(factory), alice];
         for (uint256 i = 0; i < callers.length; i++) {
@@ -471,13 +471,13 @@ contract LeanAccountTest is Setup {
     // ------------------------------------------------------------------ the account alone
 
     function test_validateUserOp_rejectsAnUninitializedAccount() public {
-        LeanAccountWith4337 bare = LeanAccountWith4337(payable(address(new ERC1967Proxy(address(implementation), ""))));
+        LeanAccount bare = LeanAccount(payable(address(new ERC1967Proxy(address(implementation), ""))));
         assertEq(_validate(bare, keccak256("an operation"), ""), SIG_VALIDATION_FAILED);
     }
 
     function test_onlyTheEntryPointValidatesAndExecutes() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         bytes32 userOpHash = keccak256("an operation");
         PackedUserOperation memory op;
         op.sender = address(account);
@@ -488,7 +488,7 @@ contract LeanAccountTest is Setup {
         address[4] memory callers = [address(this), address(account), address(factory), alice];
         for (uint256 i = 0; i < callers.length; i++) {
             bytes memory denied = abi.encodeWithSelector(
-                LeanAccountWith4337.NotFromEntryPoint.selector, callers[i], address(account), address(entryPoint)
+                LeanAccount.NotFromEntryPoint.selector, callers[i], address(account), address(entryPoint)
             );
             vm.expectRevert(denied);
             vm.prank(callers[i]);
@@ -509,7 +509,7 @@ contract LeanAccountTest is Setup {
     /// Corrupt the tag and signature, truncate, extend, or sign a different message.
     function test_validateUserOp_failsOnBadSignaturesWithoutReverting() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         bytes32 userOpHash = keccak256("an operation");
         bytes memory signatures = _pack(key.sign(userOpHash, 0));
         uint256 length = signatures.length;
@@ -555,7 +555,7 @@ contract LeanAccountTest is Setup {
         bytes memory junk
     ) public {
         vm.assume(pkRoot != 0);
-        LeanAccountWith4337 account = _create(_leanSphincsSigner(pkSeed, pkRoot));
+        LeanAccount account = _create(_leanSphincsSigner(pkSeed, pkRoot));
         assertEq(_validate(account, userOpHash, junk), SIG_VALIDATION_FAILED);
     }
 
@@ -567,7 +567,7 @@ contract LeanAccountTest is Setup {
         uint256 salt
     ) public {
         vm.assume(pkRoot != 0);
-        LeanAccountWith4337 account = _create(_leanSphincsSigner(pkSeed, pkRoot));
+        LeanAccount account = _create(_leanSphincsSigner(pkSeed, pkRoot));
         bytes memory pq;
         for (uint256 i = 0; pq.length < LEAN_SPHINCS_SIGNATURE; i++) {
             pq = bytes.concat(pq, keccak256(abi.encode(salt, i)));
@@ -581,7 +581,7 @@ contract LeanAccountTest is Setup {
 
     function test_validateUserOp_paysTheEntryPointWhatIsMissing() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         bytes32 userOpHash = keccak256("an operation");
         PackedUserOperation memory op;
         op.sender = address(account);
@@ -597,33 +597,24 @@ contract LeanAccountTest is Setup {
     /// Plain signature validation with no update or application only reads the signer.
     function test_plainValidationReadsTheSignerAndWritesNothing() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         bytes32 userOpHash = keccak256("an operation");
         bytes memory signatures = _pack(key.sign(userOpHash, 0));
 
         vm.record();
         assertEq(_validate(account, userOpHash, signatures), SIG_VALIDATION_SUCCESS);
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(account));
-        // Only the proxy implementation and activation flag are local.
-        bool sawImplementation;
-        bool sawActivation;
+        // The adapter and both words of the 40-byte protocol key live at the sender.
+        uint256 mask;
         for (uint256 i = 0; i < reads.length; i++) {
-            if (reads[i] == IMPLEMENTATION_SLOT) sawImplementation = true;
-            else if (reads[i] == PACE_STORAGE) sawActivation = true;
+            if (reads[i] == IMPLEMENTATION_SLOT) mask |= 1;
+            else if (reads[i] == SIGNER_STORAGE) mask |= 2;
+            else if (reads[i] == KEY_SLOT) mask |= 4;
+            else if (reads[i] == bytes32(uint256(KEY_SLOT) + 1)) mask |= 8;
             else fail("unexpected account slot");
         }
-        assertTrue(sawImplementation && sawActivation);
+        assertEq(mask, 15, "expected four sender slots");
         assertEq(writes.length, 0, "writes");
-        (reads, writes) = vm.accesses(address(PACE_KEYSTORE));
-        uint256 base = uint256(keccak256(abi.encode(address(account), uint256(0))));
-        uint256 mask;
-        for (uint256 i; i < reads.length; ++i) {
-            uint256 offset = uint256(reads[i]) - base;
-            assertLt(offset, 4);
-            mask |= 1 << offset;
-        }
-        assertEq(mask, 15, "expected all four keystore words");
-        assertEq(writes.length, 0, "keystore writes");
         address[5] memory others = [
             address(implementation),
             address(ecdsaVerifier),
@@ -638,7 +629,7 @@ contract LeanAccountTest is Setup {
     }
 
     function test_receivesEtherAndTokens() public {
-        LeanAccountWith4337 account = _aliceAccount(_key("alice"));
+        LeanAccount account = _aliceAccount(_key("alice"));
         vm.deal(address(this), 1 ether);
         (bool ok,) = address(account).call{value: 1 ether}("");
         assertTrue(ok);
@@ -657,7 +648,7 @@ contract LeanAccountTest is Setup {
     /// The account can move its deposit at the EntryPoint like anything else it owns: by a user operation.
     function test_handleOps_withdrawsItsDeposit() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         entryPoint.depositTo{value: 3 ether}(address(account));
 
         PackedUserOperation memory op = _op(
@@ -688,7 +679,7 @@ contract LeanAccountTest is Setup {
 
     function test_validateUserOp_dummyProofTracksValidGasForReferenceVector() public {
         (bytes20 pkSeed, bytes20 pkRoot, bytes32 hash, bytes memory pq) = _referenceVector(vm.readFile(KAT), 0);
-        LeanAccountWith4337 account = _create(_leanSphincsSigner(pkSeed, pkRoot));
+        LeanAccount account = _create(_leanSphincsSigner(pkSeed, pkRoot));
         bytes memory dummy = _pack(_dummyLeanSphincsSignature());
 
         // Warm the verifier outside --isolate before measuring the two calls.
@@ -712,7 +703,7 @@ contract LeanAccountTest is Setup {
             (bytes20 pkSeed, bytes20 pkRoot, bytes32 userOpHash, bytes memory signature) = _referenceVector(json, count);
             assertEq(signature.length, LEAN_SPHINCS_SIGNATURE);
 
-            LeanAccountWith4337 account = _create(_leanSphincsSigner(pkSeed, pkRoot));
+            LeanAccount account = _create(_leanSphincsSigner(pkSeed, pkRoot));
             assertEq(_validate(account, userOpHash, _pack(signature)), SIG_VALIDATION_SUCCESS, "the reference signer");
             emit log_named_uint("validateUserOp, leanSphincs alone: gas of the call", vm.lastCallGas().gasTotalUsed);
             assertEq(

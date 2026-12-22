@@ -251,7 +251,7 @@ contract VerifiersTest is Setup {
         ];
         address[4] memory contracts =
             [address(implementation), address(ecdsaVerifier), address(leanSphincsVerifier), address(leanSphincs)];
-        string[4] memory names = ["LeanAccountWith4337", "EcdsaVerifier", "LeanSphincsVerifier", "LeanSphincs"];
+        string[4] memory names = ["LeanAccount", "EcdsaVerifier", "LeanSphincsVerifier", "LeanSphincs"];
         for (uint256 c = 0; c < contracts.length; c++) {
             uint256[256] memory count = _instructions(contracts[c]);
             for (uint256 i = 0; i < forbidden.length; i++) {
@@ -261,7 +261,7 @@ contract VerifiersTest is Setup {
                 assertEq(count[forbidden[i]], 0, string.concat(names[c], ": instruction ", vm.toString(forbidden[i])));
             }
             // SLOAD, SSTORE: the account's own signer, and nowhere else
-            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the wallet tracks activation and updates");
+            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the account keeps its signer");
             else assertEq(count[0x54] + count[0x55], 0, string.concat(names[c], ": storage"));
         }
         uint256[256] memory inLeanSphincs = _instructions(address(leanSphincs));
@@ -273,14 +273,14 @@ contract VerifiersTest is Setup {
         assertGt(inLeanSphincs[0x20], 0, "KECCAK256");
     }
 
-    /// Persistent state lives at the proxy and the external keystore.
+    /// Persistent account state belongs to the proxy.
     function test_theFactoryReadsAndWritesNoPersistentStorage() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         vm.startPrank(address(entryPoint.senderCreator()));
         vm.record();
         for (uint256 i; i < 2; ++i) {
-            assertEq(factory.create4337(initial, i), factory.getAddress(initial, i));
+            assertEq(factory.createProxy(initial, i), factory.getAddress(initial, i));
         }
         vm.stopPrank();
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(factory));

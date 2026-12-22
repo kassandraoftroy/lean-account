@@ -6,8 +6,8 @@ import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {FrameClaims, Claim} from "./libraries/FrameClaims.sol";
 import {IPortableImplementation} from "./interfaces/IPortableImplementation.sol";
-import {IPACEKeystore} from "./interfaces/IPACEKeystore.sol";
-import {AccountKey, PACE_ID} from "./libraries/AccountKey.sol";
+import {SIGNER_STORAGE} from "./interfaces/IPortableAccountCore.sol";
+import {AccountKey} from "./libraries/AccountKey.sol";
 import {IVerifier} from "./interfaces/IVerifier.sol";
 import {PortableAccountCore} from "./PortableAccountCore.sol";
 import {FrameCode} from "./libraries/FrameCode.sol";
@@ -73,17 +73,27 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         return MessageHashUtils.toTypedDataHash(domain, message);
     }
 
-    /// @notice In the same atomic batch as EOA delegation, prove the incoming key in a self-call.
+    /// @notice Prove the key in a self-call in the same atomic batch as set-delegate.
+    ///         A keyed account keeps its existing verifier and key. Rotate separately.
     function initialize(Signer calldata initial) external onlySelf {
         _requireUninitialized();
         require(_isDelegated(), NotPortableAccount());
-        _setFrameSigner(initial);
+        Claim memory claim = FrameClaims.resolve(initial);
+        _requireClaim(claim, bytes32(0));
+        if (AccountKey.isSet()) {
+            require(AccountKey.matches(claim), SignerChanged());
+            _installAdapter(initial, claim.messageLength);
+        } else {
+            _replaceSigner(initial, claim);
+        }
     }
 
     /// @notice Both keys must prove the same Frame transaction.
     function setSigner(Signer calldata next) public onlySelf {
         _requireCurrentClaim(bytes32(0));
-        _setFrameSigner(next);
+        Claim memory claim = FrameClaims.resolve(next);
+        _requireClaim(claim, bytes32(0));
+        _replaceSigner(next, claim);
     }
 
     function setSignerAndMigrate(Signer calldata next, address target, bytes calldata initData) external {
@@ -104,8 +114,8 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
 
     function checkSigner(Signer calldata current) external view returns (bytes32) {
         require(address(this) == IMPLEMENTATION, NotPortableAccount());
-        _checkKey(current.verifier, current.key);
-        return PACE_ID;
+        FrameClaims.resolve(current);
+        return SIGNER_STORAGE;
     }
 
     function _authorizeMigration() internal virtual override onlySelf {
@@ -136,34 +146,28 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         return FrameClaims.lookup(verifier, key);
     }
 
-    function _checkKey(IVerifier verifier, bytes memory key) internal view virtual returns (Claim memory claim) {
-        claim = FrameClaims.resolve(verifier, key);
-        require(AccountKey.reversible(key, claim.key), InvalidKey(verifier, key));
-    }
-
-    function _setFrameSigner(Signer calldata next) private {
-        Claim memory claim = _checkKey(next.verifier, next.key);
-        _requireClaim(claim, bytes32(0));
-        _replaceSigner(next, claim);
-    }
-
-    /// @dev An adapter must still name exactly the enrolled proof verifier and key.
+    /// @dev Transaction proofs use the stored protocol key directly, just like EIP-8141.
+    ///      Explicit ERC-1271 claims must also match the enrolled adapter's message format.
     function _requireCurrentClaim(bytes32 digest) private view {
-        IPACEKeystore.Key memory row = _activeKey();
-        Signer memory current = _signerFrom(row);
-        require(address(current.verifier) != address(0), NoSigner());
-        Claim memory claim = _checkKey(current.verifier, current.key);
-        require(
-            claim.verifier == row.proofVerifier && claim.messageLength == row.messageLength
-                && keccak256(claim.key) == keccak256(row.key),
-            AccountKey.InvalidAccountKey()
-        );
+        Layout storage layout = _layout();
+        require(address(layout.adapter) != address(0), NoSigner());
+        Claim memory claim;
+        if (digest == 0) {
+            (claim.verifier, claim.key) = AccountKey.read();
+            claim.messageLength = layout.messageLength;
+        } else {
+            claim = FrameClaims.resolve(signer());
+            require(
+                claim.messageLength == layout.messageLength && AccountKey.matches(claim), AccountKey.InvalidAccountKey()
+            );
+        }
         _requireClaim(claim, digest);
     }
 
     function _requireClaim(Claim memory claim, bytes32 digest) private view {
         require(
-            _instruction(FrameClaims.query(claim, digest)) == bytes32(uint256(1)),
+            _instruction(FrameClaims.query(claim, digest)) == bytes32(uint256(1))
+                || (digest == 0 && _instruction(FrameClaims.alternateTransactionQuery(claim)) == bytes32(uint256(1))),
             MissingClaim(claim.verifier, keccak256(claim.key))
         );
     }

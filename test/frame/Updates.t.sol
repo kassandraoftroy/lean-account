@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
-import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
+import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {FrameSetup} from "./FrameSetup.sol";
 
@@ -125,7 +125,7 @@ contract FrameUpdatesTest is FrameSetup {
 
     function test_4337DelegateAcceptsOnlyTheEntryPointAndChecksTheIncomingProof() public {
         _delegate(address(frameCode));
-        LeanAccountWith4337 account = LeanAccountWith4337(payable(alice));
+        LeanAccount account = LeanAccount(payable(alice));
         vm.deal(alice, 1 ether);
         LeanSphincsSigner.Key memory original = _key("original");
         IPortableAccountCore.Signer memory initial = _leanSphincsSigner(original.pkSeed, original.pkRoot);
@@ -137,12 +137,12 @@ contract FrameUpdatesTest is FrameSetup {
         bytes32 digest = account.setSignerHash(next);
         bytes memory proof = _ecdsa(aliceKey, digest);
         vm.prank(address(entryPoint));
-        vm.expectRevert(LeanAccountWith4337.InvalidProof.selector);
+        vm.expectRevert(LeanAccount.InvalidProof.selector);
         account.setSignerAndMigrate4337(next, proof, address(implementation), "");
 
         proof = _ecdsa(bobKey, digest);
         vm.prank(alice, alice);
-        vm.expectPartialRevert(LeanAccountWith4337.NotFromEntryPoint.selector);
+        vm.expectPartialRevert(LeanAccount.NotFromEntryPoint.selector);
         account.setSignerAndMigrate4337(next, proof, address(implementation), "");
         assertEq(account.updateNonce(), 0);
         _assertSigner(account, initial);

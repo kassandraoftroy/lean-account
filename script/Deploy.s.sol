@@ -8,7 +8,7 @@ import {LeanSphincsVerifier} from "../src/verifiers/LeanSphincsVerifier.sol";
 import {FrameDeployment, ENTRY_POINT_V09} from "./DeployFrames.s.sol";
 
 /// Deploys the default verifiers, UniversalAccountFactory and the Frame helper.
-/// Also deploys LeanAccountWith4337 when EntryPoint v0.9 is present.
+/// Also deploys LeanAccount when EntryPoint v0.9 is present.
 /// Reruns reuse existing deployments. No Frame instructions are needed.
 ///
 ///     forge script script/Deploy.s.sol --rpc-url $RPC_URL --broadcast --private-key $KEY
@@ -28,13 +28,13 @@ contract Deploy is FrameDeployment {
         DefaultVerifiers.checkCode();
     }
 
-    function run() external returns (address factory, address frameHelper, address accountWith4337) {
+    function run() external returns (address factory, address frameHelper, address leanAccount) {
         deployVerifiers();
         bytes memory walletCreation;
         (factory, frameHelper, walletCreation) = _deployFrames();
         if (ENTRY_POINT_V09.code.length != 0) {
             vm.startBroadcast();
-            accountWith4337 = _create2(walletCreation);
+            leanAccount = _create2(walletCreation);
             vm.stopBroadcast();
         }
 
@@ -42,7 +42,7 @@ contract Deploy is FrameDeployment {
         console.log("LeanSphincs        ", DefaultVerifiers.LEAN_SPHINCS_EVM);
         console.log("LeanSphincsVerifier", address(DefaultVerifiers.LEAN_SPHINCS));
         console.log("EcdsaVerifier      ", address(DefaultVerifiers.ECDSA));
-        if (accountWith4337 == address(0)) console.log("Skipped LeanAccountWith4337: no EntryPoint v0.9");
-        else console.log("LeanAccountWith4337", accountWith4337);
+        if (leanAccount == address(0)) console.log("Skipped LeanAccount: no EntryPoint v0.9");
+        else console.log("LeanAccount", leanAccount);
     }
 }

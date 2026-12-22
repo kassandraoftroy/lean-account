@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
-import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
+import {LeanAccount} from "../src/LeanAccount.sol";
 import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
 import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {Setup} from "./utils/Setup.sol";
@@ -49,7 +49,7 @@ contract ERC6492Test is Setup {
         address predicted = op.sender;
         bytes32 digest = _messageHash(predicted, HASH);
         bytes memory proof = key.sign(digest, 0);
-        bytes memory deployment = abi.encodeCall(factory.create4337, (initial, 0));
+        bytes memory deployment = abi.encodeCall(factory.createProxy, (initial, 0));
         bytes memory wrapped = abi.encodePacked(abi.encode(address(factory), deployment, proof), ERC6492_SUFFIX);
         ERC6492Checker checker = new ERC6492Checker();
 
@@ -61,7 +61,7 @@ contract ERC6492Test is Setup {
         vm.deal(predicted, 1 ether);
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
-        assertEq(LeanAccountWith4337(payable(predicted)).messageHash(HASH), digest);
+        assertEq(LeanAccount(payable(predicted)).messageHash(HASH), digest);
         assertTrue(checker.isValidSig(predicted, HASH, wrapped));
         assertTrue(checker.isValidSig(predicted, HASH, proof));
         assertFalse(checker.isValidSig(predicted, keccak256("other message"), wrapped));

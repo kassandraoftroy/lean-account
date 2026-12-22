@@ -43,7 +43,7 @@ DEPLOYMENT_NONCE = os.environ.get("DEPLOYMENT_NONCE", "0")
 BUNDLER = os.environ.get("BUNDLER_URL")
 STATE_PROFILE = "single-leanSPHINCS:160-v1"
 # Deploy.s.sol checks the adapter address and code against DefaultVerifiers.sol.
-LEAN_SPHINCS = "0x8B65d154C18d2C7c6657D96aD402AEB2f4F79091"
+LEAN_SPHINCS = "0x33789A0B37FB60C342da5Fa99BcAdbD222746D0A"
 OP = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)"
 BATCH_MODE = "0x01" + "00" * 31  # ERC-7821 atomic batch without opData
 USER_OPERATION_EVENT = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f"
@@ -87,7 +87,7 @@ class Signer:
 
 class Account:
     def __init__(self):
-        self.implementation = call(FACTORY, "implementation4337()(address)")
+        self.implementation = call(FACTORY, "implementation()(address)")
         self.entry_point = call(self.implementation, "entryPoint()(address)")
         if call(self.implementation, "supportsExecutionMode(bytes32)(bool)", BATCH_MODE) != "true":
             sys.exit("the wallet does not support ERC-7821 batches without opData")
@@ -138,7 +138,7 @@ class Account:
         init_code = "0x"
         if deploy:
             fields["factory"] = FACTORY
-            fields["factoryData"] = cast("calldata", "create4337((address,bytes),uint256)",
+            fields["factoryData"] = cast("calldata", "createProxy((address,bytes),uint256)",
                                          self.initial.record, DEPLOYMENT_NONCE)
             init_code = FACTORY + fields["factoryData"][2:]
 

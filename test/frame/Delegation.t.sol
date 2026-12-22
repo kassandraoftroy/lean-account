@@ -6,11 +6,11 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 import {UUPSUpgradeable} from "@openzeppelin/contracts/proxy/utils/UUPSUpgradeable.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 
-import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
+import {LeanAccount} from "../../src/LeanAccount.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
-import {LeanAccountWith4337Harness} from "./FrameModel.sol";
+import {LeanAccountHarness} from "./FrameModel.sol";
 import {AcceptsEverything, ThirdScheme} from "./Frames.t.sol";
 import {FrameSetup} from "./FrameSetup.sol";
 
@@ -20,11 +20,11 @@ contract DelegationTest is FrameSetup {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
 
     /// Alice's EOA.
-    LeanAccountWith4337 account;
+    LeanAccount account;
 
     function setUp() public override {
         super.setUp();
-        account = LeanAccountWith4337(payable(alice));
+        account = LeanAccount(payable(alice));
         vm.deal(alice, 10 ether);
     }
 
@@ -84,7 +84,7 @@ contract DelegationTest is FrameSetup {
         address[4] memory callers = [address(this), address(factory), address(entryPoint), FRAME_ENTRY_POINT];
         for (uint256 i = 0; i < callers.length; i++) {
             vm.prank(callers[i]);
-            vm.expectRevert(LeanAccountWith4337.NotInitializer.selector);
+            vm.expectRevert(LeanAccount.NotInitializer.selector);
             account.initialize4337(signer);
         }
         assertEq(address(account.signer().verifier), address(0));
@@ -98,16 +98,16 @@ contract DelegationTest is FrameSetup {
     /// A proxy can only receive its first signer during creation.
     function test_initialize_ofAProxyIsWhenItIsMade() public {
         IPortableAccountCore.Signer memory signer = _signerOf(_key("alice"));
-        LeanAccountWith4337 proxy = LeanAccountWith4337(payable(address(new ERC1967Proxy(address(implementation), ""))));
-        vm.expectRevert(LeanAccountWith4337.NotInitializer.selector);
+        LeanAccount proxy = LeanAccount(payable(address(new ERC1967Proxy(address(implementation), ""))));
+        vm.expectRevert(LeanAccount.NotInitializer.selector);
         proxy.initialize4337(signer);
         vm.prank(address(factory));
-        vm.expectRevert(LeanAccountWith4337.NotInitializer.selector);
+        vm.expectRevert(LeanAccount.NotInitializer.selector);
         proxy.initialize4337(signer);
         assertEq(address(proxy.signer().verifier), address(0));
 
-        bytes memory init = abi.encodeCall(LeanAccountWith4337.initialize4337, (signer));
-        proxy = LeanAccountWith4337(payable(address(new ERC1967Proxy(address(implementation), init))));
+        bytes memory init = abi.encodeCall(LeanAccount.initialize4337, (signer));
+        proxy = LeanAccount(payable(address(new ERC1967Proxy(address(implementation), init))));
         _assertSigner(proxy, signer);
     }
 
@@ -155,7 +155,7 @@ contract DelegationTest is FrameSetup {
 
     function test_bobBootstrapsAndRotatesUsingFrames() public {
         (address bob, uint256 bobEcdsaKey) = makeAddrAndKey("bob");
-        LeanAccountWith4337 bobAccount = LeanAccountWith4337(payable(bob));
+        LeanAccount bobAccount = LeanAccount(payable(bob));
         LeanSphincsSigner.Key memory original = _key("bob original");
         LeanSphincsSigner.Key memory replacement = _key("bob replacement");
         IPortableAccountCore.Signer memory initial = _leanSphincsSigner(original.pkSeed, original.pkRoot);
@@ -195,7 +195,7 @@ contract DelegationTest is FrameSetup {
 
     function test_carterBootstrapsTheDualAccountAndSpendsThroughBothTransports() public {
         (address carter, uint256 carterEcdsaKey) = makeAddrAndKey("carter");
-        LeanAccountWith4337 carterAccount = LeanAccountWith4337(payable(carter));
+        LeanAccount carterAccount = LeanAccount(payable(carter));
         LeanSphincsSigner.Key memory key = _key("carter");
         IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         assertEq(carter.code.length, 0);
@@ -383,7 +383,7 @@ contract DelegationTest is FrameSetup {
         _proveEcdsa(aliceKey, 0, _begin(alice));
         _verifyReverts(alice, APPROVE_EXECUTION_AND_PAYMENT, _missing(leanSphincsProof, keccak256(_publicKey(key))));
 
-        LeanAccountWith4337Harness other = new LeanAccountWith4337Harness(entryPoint, frameHelper, model);
+        LeanAccountHarness other = new LeanAccountHarness(entryPoint, frameHelper, model);
         _approved(key);
         vm.expectEmit(alice);
         emit IPortableAccountCore.Migrated(address(other));

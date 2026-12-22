@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {CommonBase} from "forge-std/Base.sol";
+import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
-import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
+import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
-import {IPACEKeystore} from "../../src/interfaces/IPACEKeystore.sol";
-import {PACE_KEYSTORE} from "../../src/libraries/AccountKey.sol";
-
-// Test-only address. The draft has not assigned a native delegate.
-address constant MIMIC_SCA_DELEGATE = address(0xD001);
+import {DEFAULT_ACCOUNT} from "../../src/Bootloader.sol";
+import {KEY_SLOT} from "../../src/libraries/AccountKey.sol";
 
 /// @notice Model the EIP-8141 and EIP-7851 instructions used by the accounts. The model
 ///         runs PROOF verifiers, answers frame queries, records approvals and tracks pending delegations.
 /// @dev    Tests supply the first 32 bytes of the signing hash and previous frame status. The model omits
 ///         transaction encoding, gas accounting, fee settlement and the proof execution environment.
-contract FrameModel {
+contract FrameModel is CommonBase {
     uint256 constant APPROVE_PAYMENT = 1;
     uint256 constant APPROVE_EXECUTION = 2;
 
@@ -150,25 +149,56 @@ contract FrameModel {
     function setSelfDelegate(address delegate) external {
         require(inTransaction, Invalid("SETSELFDELEGATE outside a transaction of the model"));
         require(delegate != address(0) && !refuseDelegation, LeanAccountBase.FrameInstructionFailed());
-        // Creation rule from forshtat/EIPs#11. The registration must already exist at this instruction.
-        if (delegate == MIMIC_SCA_DELEGATE) {
-            require(PACE_KEYSTORE.readKey(msg.sender).proofVerifier != address(0), Invalid("no registered key"));
-        }
         pendingDelegate[msg.sender] = delegate;
     }
 
-    /// Model the first empty VERIFY against the external key, independently of the constructor's check.
+    /// The default code checks either transaction claim. No adapter or message length is stored.
+    function _provesKey(address verifier, bytes memory key) private view returns (bool) {
+        return
+            hasClaim(verifier, key, 0)
+                || claims[keccak256(abi.encode(transaction, verifier, _claim(key, new bytes(40))))];
+    }
+
+    /// Decode the protocol words directly, independently of the wallet implementation.
+    function _requireKey(address account) private view {
+        bytes32 first = vm.load(account, KEY_SLOT);
+        uint256 k = uint8(first[20]);
+        require(k >= 32 && k <= 64, Invalid("invalid account key length"));
+        bytes memory data = abi.encodePacked(first, vm.load(account, bytes32(uint256(KEY_SLOT) + 1)));
+        if (k > 43) data = bytes.concat(data, vm.load(account, bytes32(uint256(KEY_SLOT) + 2)));
+        require(_provesKey(address(bytes20(first)), Bytes.slice(data, 21, 21 + k)), Invalid("missing account claim"));
+    }
+
+    /// Empty VERIFY on an account delegated to the EIP-8141 default code.
     function verifyNative(address account, uint256 flags, bytes calldata data) external {
         verifyFrame(flags);
-        require(pendingDelegate[account] == MIMIC_SCA_DELEGATE && data.length == 0, Invalid("bad native VERIFY"));
-        IPACEKeystore.Key memory row = PACE_KEYSTORE.readKey(account);
-        bytes memory claim = _claim(row.key, new bytes(row.messageLength));
-        require(
-            row.proofVerifier == address(0x81a3) && row.messageLength == 40 && row.key.length == 40
-                && claims[keccak256(abi.encode(transaction, row.proofVerifier, claim))],
-            Invalid("missing PQ claim")
-        );
+        require(pendingDelegate[account] == DEFAULT_ACCOUNT && data.length == 0, Invalid("bad native VERIFY"));
+        _requireKey(account);
         _approve(account, allowedScope);
+    }
+
+    /// Model only the keyed account's set-delegate and set-key SENDER operations, targeting itself.
+    function nativeSender(bytes calldata data) external {
+        require(
+            senderApproved && payer != address(0) && pendingDelegate[sender] == DEFAULT_ACCOUNT,
+            Invalid("not an approved keyed sender")
+        );
+        if (data.length == 21 && data[0] == 0x00) {
+            address delegate = address(bytes20(data[1:]));
+            require(delegate != address(0) && delegate != DEFAULT_ACCOUNT, Invalid("invalid delegate"));
+            _requireKey(sender);
+            pendingDelegate[sender] = delegate;
+            return;
+        }
+        require(data.length >= 53 && data.length <= 85 && data[0] == 0x01, Invalid("bad set-key"));
+        _requireKey(sender);
+        address verifier = address(bytes20(data[1:21]));
+        bytes calldata key = data[21:];
+        require(_provesKey(verifier, key), Invalid("missing new key claim"));
+        vm.store(sender, KEY_SLOT, bytes32(abi.encodePacked(verifier, uint8(key.length), key)));
+        vm.store(sender, bytes32(uint256(KEY_SLOT) + 1), bytes32(key[11:]));
+        // A shorter key leaves the old third word untouched.
+        if (key.length > 43) vm.store(sender, bytes32(uint256(KEY_SLOT) + 2), bytes32(key[43:]));
     }
 
     /// For the tests: SETSELFDELEGATE halts whatever the address.
@@ -219,13 +249,13 @@ contract ModeledFrameHelper {
     }
 }
 
-/// @notice LeanAccountWith4337 with its instructions of EIP-8141 and EIP-7851 answered by a FrameModel. Everything
+/// @notice LeanAccount with its instructions of EIP-8141 and EIP-7851 answered by a FrameModel. Everything
 ///         else is the contract's own code.
-contract LeanAccountWith4337Harness is LeanAccountWith4337 {
+contract LeanAccountHarness is LeanAccount {
     FrameModel immutable MODEL;
 
     constructor(IEntryPoint entryPoint_, address frameHelper_, FrameModel model)
-        LeanAccountWith4337(entryPoint_, frameHelper_)
+        LeanAccount(entryPoint_, frameHelper_)
     {
         MODEL = model;
     }

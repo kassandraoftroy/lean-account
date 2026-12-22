@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {Setup} from "../utils/Setup.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
-import {FrameModel, LeanAccountWith4337Harness, Secp256k1VerifierModel} from "./FrameModel.sol";
+import {FrameModel, LeanAccountHarness, Secp256k1VerifierModel} from "./FrameModel.sol";
 
 /// Runs the account and proof verifiers with Frame instructions supplied by the test model.
 abstract contract FrameSetup is Setup {
@@ -17,8 +17,8 @@ abstract contract FrameSetup is Setup {
 
     FrameModel model;
     uint256 transactions;
-    /// LeanAccountWith4337, with its instructions answered by the model.
-    LeanAccountWith4337Harness frameCode;
+    /// LeanAccount, with its instructions answered by the model.
+    LeanAccountHarness frameCode;
     bytes aliceBytes;
     bytes32 aliceFrameKeyHash;
 
@@ -27,7 +27,7 @@ abstract contract FrameSetup is Setup {
         vm.setEvmVersion("prague");
         model = new FrameModel();
         vm.etch(SECP256K1_VERIFIER, address(new Secp256k1VerifierModel()).code);
-        frameCode = new LeanAccountWith4337Harness(entryPoint, frameHelper, model);
+        frameCode = new LeanAccountHarness(entryPoint, frameHelper, model);
         aliceBytes = abi.encodePacked(alice);
         aliceFrameKeyHash = keccak256(abi.encode(alice));
     }

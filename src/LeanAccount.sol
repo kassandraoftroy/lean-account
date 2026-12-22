@@ -7,15 +7,14 @@ import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOper
 import {ERC7821} from "@openzeppelin/contracts/account/extensions/draft-ERC7821.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {LowLevelCall} from "@openzeppelin/contracts/utils/LowLevelCall.sol";
-import {Claim} from "./libraries/FrameClaims.sol";
+import {Claim, FrameClaims} from "./libraries/FrameClaims.sol";
 import {TransientSlot} from "@openzeppelin/contracts/utils/TransientSlot.sol";
 import {IExecution4337} from "./interfaces/IExecution4337.sol";
-import {IVerifier} from "./interfaces/IVerifier.sol";
 import {LeanAccountBase} from "./LeanAccountBase.sol";
 import {SignerValidation} from "./libraries/SignerValidation.sol";
 
 /// @notice A Frames account with an additional ERC-4337 entry point. Both paths use the same signer.
-contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution4337 {
+contract LeanAccount is LeanAccountBase, IAccount, ERC7821, IExecution4337 {
     using TransientSlot for *;
 
     bytes3 private constant ECDSA_DISABLED_PREFIX = 0xef0101;
@@ -58,7 +57,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
             address(this).code.length != 23 || bytes3(address(this).code) != ECDSA_DISABLED_PREFIX,
             FramesInitializationRequired()
         );
-        _replaceSigner(initial, _checkKey(initial.verifier, initial.key));
+        _replaceSigner(initial, FrameClaims.resolve(initial));
     }
 
     /// @notice EIP-7702 setup via a sponsored UserOperation. The delegation authorizes code only.
@@ -70,7 +69,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
         (address recovered, ECDSA.RecoverError err,) =
             ECDSA.tryRecoverCalldata(sponsoredSetupHash(address(this), initial), authorization);
         require(err == ECDSA.RecoverError.NoError && recovered == address(this), InvalidProof());
-        _replaceSigner(initial, _checkKey(initial.verifier, initial.key));
+        _replaceSigner(initial, FrameClaims.resolve(initial));
     }
 
     /// @notice Call on the implementation before signing the delegation. This authorization is for setup only.
@@ -116,7 +115,7 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
     }
 
     function _setSigner4337(Signer memory next, bytes memory proof) private {
-        Claim memory claim = _checkKey(next.verifier, next.key);
+        Claim memory claim = FrameClaims.resolve(next);
         require(SignerValidation.verify(next, setSignerHash(next), proof), InvalidProof());
         _replaceSigner(next, claim);
     }
@@ -127,11 +126,6 @@ contract LeanAccountWith4337 is LeanAccountBase, IAccount, ERC7821, IExecution43
 
     function _hashSigner(Signer memory value) private pure returns (bytes32) {
         return keccak256(abi.encode(SIGNER_TYPEHASH, value.verifier, keccak256(value.key)));
-    }
-
-    function _checkKey(IVerifier verifier, bytes memory key) internal view override returns (Claim memory claim) {
-        claim = super._checkKey(verifier, key);
-        require(verifier.isKey(key), InvalidKey(verifier, key));
     }
 
     function _authorizeMigration() internal override {

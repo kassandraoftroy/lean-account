@@ -10,7 +10,7 @@ import {IERC7821} from "@openzeppelin/contracts/interfaces/draft-IERC7821.sol";
 
 import {Deploy, ENTRY_POINT_V09} from "../../script/Deploy.s.sol";
 import {IVerifier} from "../../src/interfaces/IVerifier.sol";
-import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
+import {LeanAccount} from "../../src/LeanAccount.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {UniversalAccountFactory} from "../../src/UniversalAccountFactory.sol";
 import {DefaultVerifiers} from "../../src/libraries/DefaultVerifiers.sol";
@@ -54,7 +54,7 @@ abstract contract Setup is Test {
     address internal frameHelper;
     IVerifier leanSphincsVerifier;
     IVerifier ecdsaVerifier;
-    LeanAccountWith4337 implementation;
+    LeanAccount implementation;
     UniversalAccountFactory factory;
     Counter counter;
 
@@ -67,9 +67,7 @@ abstract contract Setup is Test {
     uint256 aliceKey;
 
     function setUp() public virtual {
-        Deploy script = new Deploy();
-        script.deployVerifiers();
-        script.deployMockKeystore();
+        new Deploy().deployVerifiers();
         frameHelper = _deploy(FrameCode.FRAME_HELPER);
         vm.setNonce(ENTRY_POINT_V09, 1);
         deployCodeTo("EntryPoint.sol:EntryPoint", ENTRY_POINT_V09);
@@ -79,7 +77,7 @@ abstract contract Setup is Test {
         ecdsaVerifier = DefaultVerifiers.ECDSA;
         leanSphincsVerifier = DefaultVerifiers.LEAN_SPHINCS;
         leanSphincs = LeanSphincsVerifier(address(leanSphincsVerifier)).leanSphincs();
-        implementation = new LeanAccountWith4337(entryPoint, frameHelper);
+        implementation = new LeanAccount(entryPoint, frameHelper);
         factory = new UniversalAccountFactory(implementation, frameHelper);
         counter = new Counter();
         (alice, aliceKey) = makeAddrAndKey("alice");
@@ -126,22 +124,22 @@ abstract contract Setup is Test {
         return DefaultVerifiers.leanSphincsSigner(seed, root);
     }
 
-    function _create(IPortableAccountCore.Signer memory initial) internal returns (LeanAccountWith4337 account) {
+    function _create(IPortableAccountCore.Signer memory initial) internal returns (LeanAccount account) {
         return _createAs(initial, address(implementation));
     }
 
     /// A live account fixture, independent of the factory deployment path.
     function _createAs(IPortableAccountCore.Signer memory initial, address target)
         internal
-        returns (LeanAccountWith4337 account)
+        returns (LeanAccount account)
     {
-        bytes memory init = abi.encodeCall(LeanAccountWith4337.initialize4337, (initial));
-        account = LeanAccountWith4337(payable(address(new ERC1967Proxy(target, init))));
+        bytes memory init = abi.encodeCall(LeanAccount.initialize4337, (initial));
+        account = LeanAccount(payable(address(new ERC1967Proxy(target, init))));
         vm.deal(address(account), 10 ether);
     }
 
     /// Alice’s account uses one leanSPHINCS key.
-    function _aliceAccount(LeanSphincsSigner.Key memory key) internal returns (LeanAccountWith4337) {
+    function _aliceAccount(LeanSphincsSigner.Key memory key) internal returns (LeanAccount) {
         return _create(_leanSphincsSigner(key.pkSeed, key.pkRoot));
     }
 
@@ -163,7 +161,8 @@ abstract contract Setup is Test {
         view
         returns (PackedUserOperation memory op)
     {
-        bytes memory initCode = abi.encodePacked(address(factory), abi.encodeCall(factory.create4337, (initial, index)));
+        bytes memory initCode =
+            abi.encodePacked(address(factory), abi.encodeCall(factory.createProxy, (initial, index)));
         op = _op(factory.getAddress(initial, index), initCode, callData);
         op.accountGasLimits = bytes32((uint256(499_999) << 128) | 150_000);
         op.preVerificationGas = 450_000;
@@ -197,15 +196,11 @@ abstract contract Setup is Test {
     }
 
     /// A user operation by which the account calls itself.
-    function _selfOp(LeanAccountWith4337 account, bytes memory call)
-        internal
-        view
-        returns (PackedUserOperation memory)
-    {
+    function _selfOp(LeanAccount account, bytes memory call) internal view returns (PackedUserOperation memory) {
         return _op(address(account), "", _singleCall(address(account), 0, call));
     }
 
-    function _pay(LeanAccountWith4337 account, uint256 amount) internal view returns (PackedUserOperation memory) {
+    function _pay(LeanAccount account, uint256 amount) internal view returns (PackedUserOperation memory) {
         return _op(address(account), "", _singleCall(recipient, amount, ""));
     }
 
@@ -265,7 +260,7 @@ abstract contract Setup is Test {
 
     /// validateUserOp as the EntryPoint calls it, on a user operation that has only a sender and a signature:
     /// the account reads nothing else of it.
-    function _validate(LeanAccountWith4337 account, bytes32 userOpHash, bytes memory signature)
+    function _validate(LeanAccount account, bytes32 userOpHash, bytes memory signature)
         internal
         returns (uint256 validationData)
     {

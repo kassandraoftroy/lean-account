@@ -5,9 +5,10 @@ import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOper
 import {TestPaymasterAcceptAll} from "account-abstraction/test/TestPaymasterAcceptAll.sol";
 import {Deploy} from "../script/Deploy.s.sol";
 import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
-import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
+import {LeanAccount} from "../src/LeanAccount.sol";
+import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
+import {KEY_SLOT} from "../src/libraries/AccountKey.sol";
 import {DefaultVerifiers} from "../src/libraries/DefaultVerifiers.sol";
-import {PACE_KEYSTORE} from "../src/libraries/AccountKey.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
 
@@ -51,12 +52,26 @@ contract AccountBootloaderTest is Setup {
         script.deployVerifiers();
     }
 
-    function test_deploymentRechecksSharedMockCode() public {
+    function test_deployScriptKeepsTheSameAddressWithOrWithoutEntryPoint() public {
         Deploy script = new Deploy();
-        script.deployMockKeystore();
-        vm.etch(address(PACE_KEYSTORE), hex"00");
-        vm.expectRevert("unexpected mock PACE keystore");
-        script.deployMockKeystore();
+        Core.Signer memory initial = _leanSphincsSigner(SEED, ROOT);
+        uint256 beforeDeploy = vm.snapshotState();
+
+        vm.etch(address(entryPoint), "");
+        (address nativeFactory,, address skipped) = script.run();
+        assertEq(skipped, address(0));
+        address pinned = UniversalAccountFactory(nativeFactory).implementation();
+        assertEq(pinned.code.length, 0);
+        address predicted = UniversalAccountFactory(nativeFactory).getAddress(initial, 7);
+
+        assertTrue(vm.revertToState(beforeDeploy));
+        vm.chainId(block.chainid + 1);
+        (address proxyFactory,, address wallet) = script.run();
+        assertEq(proxyFactory, nativeFactory);
+        assertEq(wallet, pinned);
+        assertGt(wallet.code.length, 0);
+        assertEq(address(LeanAccount(payable(wallet)).entryPoint()), address(entryPoint));
+        assertEq(UniversalAccountFactory(proxyFactory).getAddress(initial, 7), predicted);
     }
 
     function test_predictedPqAccountPaysForItsOwnDeploymentAndFirstPayment() public {
@@ -112,7 +127,7 @@ contract AccountBootloaderTest is Setup {
         _expectFailedOp("AA24 signature error");
         _handle(op);
         assertEq(op.sender.code.length, 0);
-        assertEq(address(PACE_KEYSTORE.readKey(op.sender).adapter), address(0));
+        assertEq(vm.load(op.sender, KEY_SLOT), bytes32(0));
         assertEq(op.sender.balance, 2 ether);
         assertEq(entryPoint.balanceOf(op.sender), 0);
         assertEq(entryPoint.getNonce(op.sender, 0), 0);
@@ -156,7 +171,7 @@ contract AccountBootloaderTest is Setup {
     }
 
     function _assertInstalled(address sender, Core.Signer memory initial) private view {
-        LeanAccountWith4337 account = LeanAccountWith4337(payable(sender));
+        LeanAccount account = LeanAccount(payable(sender));
         assertEq(account.implementation(), address(implementation));
         assertEq(account.updateNonce(), 0);
         assertEq(entryPoint.getNonce(sender, 0), 1);

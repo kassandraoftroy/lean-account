@@ -6,17 +6,17 @@ import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOper
 import {TestPaymasterAcceptAll} from "account-abstraction/test/TestPaymasterAcceptAll.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
-import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
+import {LeanAccount} from "../src/LeanAccount.sol";
 import {LeanAccountBase} from "../src/LeanAccountBase.sol";
 import {Setup} from "./utils/Setup.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 
 /// Prague supplies EIP-7702. Only the proposed EIP-7851 instruction is modeled: record the
 /// requested target without applying the deferred designation or changing ECDSA authority.
-contract SponsoredDelegationHarness is LeanAccountWith4337 {
+contract SponsoredDelegationHarness is LeanAccount {
     address public pendingDelegate;
 
-    constructor(IEntryPoint entryPoint_, address helper) LeanAccountWith4337(entryPoint_, helper) {}
+    constructor(IEntryPoint entryPoint_, address helper) LeanAccount(entryPoint_, helper) {}
 
     function _setSelfDelegate(address target) internal override {
         pendingDelegate = target;
@@ -71,11 +71,11 @@ contract SponsoredSetupTest is Setup {
         assertEq(alice.balance, 0);
         assertLt(paymaster.getDeposit(), 1 ether);
         assertEq(alice.code, abi.encodePacked(hex"ef0100", address(implementation)));
-        _assertSigner(LeanAccountWith4337(payable(alice)), signer);
+        _assertSigner(LeanAccount(payable(alice)), signer);
 
         vm.prank(address(entryPoint.senderCreator()));
         vm.expectRevert(IPortableAccountCore.AlreadyInitialized.selector);
-        LeanAccountWith4337(payable(alice)).initializeSponsored4337(signer, authorization);
+        LeanAccount(payable(alice)).initializeSponsored4337(signer, authorization);
     }
 
     function test_sponsoredSetupCanUseANewEcdsaKeyWithoutAnAction() public {
@@ -88,7 +88,7 @@ contract SponsoredSetupTest is Setup {
         assertEq(entryPoint.getNonce(alice, 0), 1);
         assertEq(alice.balance, 0);
         assertLt(paymaster.getDeposit(), 1 ether);
-        _assertSigner(LeanAccountWith4337(payable(alice)), signer);
+        _assertSigner(LeanAccount(payable(alice)), signer);
     }
 
     /// Carter's first sponsored operation requests retirement of legacy ECDSA after validating
@@ -129,7 +129,7 @@ contract SponsoredSetupTest is Setup {
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _expectFailedOp("AA24 signature error");
         _handle(op);
-        assertEq(address(LeanAccountWith4337(payable(alice)).signer().verifier), address(0));
+        assertEq(address(LeanAccount(payable(alice)).signer().verifier), address(0));
     }
 
     /// EntryPoint preserves successful validation when execution fails. On Prague, setup alone
@@ -143,7 +143,7 @@ contract SponsoredSetupTest is Setup {
         );
         _handle(op);
         assertEq(alice.code, abi.encodePacked(hex"ef0100", address(implementation)));
-        _assertSigner(LeanAccountWith4337(payable(alice)), signer);
+        _assertSigner(LeanAccount(payable(alice)), signer);
     }
 
     function test_sponsorCannotReplaceTheSigner() public {
@@ -159,11 +159,11 @@ contract SponsoredSetupTest is Setup {
                 IEntryPoint.FailedOpWithRevert.selector,
                 0,
                 "AA13 EIP7702 sender init failed",
-                abi.encodeWithSelector(LeanAccountWith4337.InvalidProof.selector)
+                abi.encodeWithSelector(LeanAccount.InvalidProof.selector)
             )
         );
         _handle(op);
-        assertEq(address(LeanAccountWith4337(payable(alice)).signer().verifier), address(0));
+        assertEq(address(LeanAccount(payable(alice)).signer().verifier), address(0));
     }
 
     function test_firstUserOperationMustProveTheNewKey() public {
@@ -173,22 +173,22 @@ contract SponsoredSetupTest is Setup {
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _expectFailedOp("AA24 signature error");
         _handle(op);
-        assertEq(address(LeanAccountWith4337(payable(alice)).signer().verifier), address(0));
+        assertEq(address(LeanAccount(payable(alice)).signer().verifier), address(0));
     }
 
     function test_sponsoredSetupRequiresSenderCreator() public {
         IPortableAccountCore.Signer memory signer = _signer(ecdsaVerifier, abi.encodePacked(alice));
         bytes memory authorization = _setupProof(signer);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
-        vm.expectRevert(LeanAccountWith4337.NotInitializer.selector);
-        LeanAccountWith4337(payable(alice)).initializeSponsored4337(signer, authorization);
+        vm.expectRevert(LeanAccount.NotInitializer.selector);
+        LeanAccount(payable(alice)).initializeSponsored4337(signer, authorization);
     }
 
     function test_senderCreatorCannotInitializeAnEmptyProxy() public {
-        LeanAccountWith4337 proxy = LeanAccountWith4337(payable(address(new ERC1967Proxy(address(implementation), ""))));
+        LeanAccount proxy = LeanAccount(payable(address(new ERC1967Proxy(address(implementation), ""))));
         IPortableAccountCore.Signer memory signer = _signer(ecdsaVerifier, abi.encodePacked(alice));
         vm.prank(address(entryPoint.senderCreator()));
-        vm.expectRevert(LeanAccountWith4337.NotInitializer.selector);
+        vm.expectRevert(LeanAccount.NotInitializer.selector);
         proxy.initializeSponsored4337(signer, "");
     }
 
@@ -219,7 +219,7 @@ contract SponsoredSetupTest is Setup {
         IPortableAccountCore.Signer memory signer = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         bytes32 digest = implementation.sponsoredSetupHash(alice, signer);
         assertNotEq(digest, implementation.sponsoredSetupHash(recipient, signer));
-        LeanAccountWith4337 other = new LeanAccountWith4337(entryPoint, frameHelper);
+        LeanAccount other = new LeanAccount(entryPoint, frameHelper);
         assertNotEq(digest, other.sponsoredSetupHash(alice, signer));
         vm.chainId(block.chainid + 1);
         assertNotEq(digest, implementation.sponsoredSetupHash(alice, signer));

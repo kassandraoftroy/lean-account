@@ -5,11 +5,10 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 import {ERC7913P256Verifier} from "@openzeppelin/contracts/utils/cryptography/verifiers/ERC7913P256Verifier.sol";
 import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
 import {Bootloader} from "../src/Bootloader.sol";
-import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
+import {IPortableAccountCore as Core, SIGNER_STORAGE} from "../src/interfaces/IPortableAccountCore.sol";
 import {IPortableImplementation} from "../src/interfaces/IPortableImplementation.sol";
 import {IVerifier} from "../src/interfaces/IVerifier.sol";
-import {IPACEKeystore} from "../src/interfaces/IPACEKeystore.sol";
-import {PACE_KEYSTORE, PACE_ID} from "../src/libraries/AccountKey.sol";
+import {KEY_SLOT} from "../src/libraries/AccountKey.sol";
 import {PortableAccountCore} from "../src/PortableAccountCore.sol";
 import {EcdsaVerifier} from "../src/verifiers/EcdsaVerifier.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
@@ -20,7 +19,7 @@ contract SetupWallet is PortableAccountCore, IPortableImplementation {
     uint256 public setting;
 
     function checkSigner(Signer calldata) external pure returns (bytes32) {
-        return PACE_ID;
+        return SIGNER_STORAGE;
     }
 
     function setup(uint256 value) external onlySelf {
@@ -29,18 +28,14 @@ contract SetupWallet is PortableAccountCore, IPortableImplementation {
     }
 
     function changePolicy() external onlySelf {
-        delete _layout().initialized;
+        delete _layout().adapter;
     }
 
     function changeFrameVerifier() external onlySelf {
-        // A delegatecall can change even the write guard. The post-setup comparison must catch this.
-        IPACEKeystore.Key memory row = PACE_KEYSTORE.readKey(address(this));
-        row.proofVerifier = address(0xdead);
-        bytes32 slot = keccak256("leanaccount.transient.WritingKey");
+        // Change just the last bit of the 20-byte verifier, preserving the length and key.
         assembly ("memory-safe") {
-            tstore(slot, 1)
+            sstore(KEY_SLOT, xor(sload(KEY_SLOT), shl(96, 1)))
         }
-        PACE_KEYSTORE.setKey(row);
     }
 
     function nestedMigration(address destination) external onlySelf {
@@ -86,8 +81,8 @@ contract GenericBootloaderTest is Setup {
         assertEq(predicted, _expectedAddress(initial, deploymentNonce));
         assertNotEq(predicted, factory.getAddress(initial, deploymentNonce ^ 1));
         vm.startPrank(address(entryPoint.senderCreator()));
-        assertEq(factory.create4337(initial, deploymentNonce), predicted);
-        assertEq(factory.create4337(initial, deploymentNonce), predicted);
+        assertEq(factory.createProxy(initial, deploymentNonce), predicted);
+        assertEq(factory.createProxy(initial, deploymentNonce), predicted);
         vm.stopPrank();
         _assertSigner(Core(predicted), initial);
         assertEq(predicted.codehash, keccak256(type(ERC1967Proxy).runtimeCode));
@@ -105,7 +100,7 @@ contract GenericBootloaderTest is Setup {
         assertEq(factory.getAddress(initial, 0), predicted);
         vm.prank(senderCreator);
         vm.expectRevert();
-        factory.create4337(initial, 0);
+        factory.createProxy(initial, 0);
         assertEq(predicted.code.length, 0);
     }
 
@@ -113,11 +108,9 @@ contract GenericBootloaderTest is Setup {
         Core.Signer memory initial = _single();
         address predicted = factory.getAddress(initial, 0);
         vm.expectRevert(UniversalAccountFactory.NotSenderCreator.selector);
-        factory.create4337(initial, 0);
+        factory.createProxy(initial, 0);
         vm.expectRevert(UniversalAccountFactory.NotFrameEntryPoint.selector);
         factory.createNative(initial, 0);
-        vm.expectRevert(UniversalAccountFactory.NotFrameEntryPoint.selector);
-        factory.createProxyWithFrame(initial, 0);
         assertEq(predicted.code.length, 0);
     }
 
@@ -127,17 +120,18 @@ contract GenericBootloaderTest is Setup {
         vm.etch(predicted, abi.encodePacked(hex"ef0100", address(implementation)));
         vm.prank(address(entryPoint.senderCreator()));
         vm.expectRevert(UniversalAccountFactory.UnexpectedAccountCode.selector);
-        factory.create4337(initial, 0);
+        factory.createProxy(initial, 0);
     }
 
     function test_deployedProxyCanRetryMigrationAfterIncompatibleOrNestedSetup() public {
         Core.Signer memory initial = _single();
         address predicted = factory.getAddress(initial, 0);
         vm.prank(address(entryPoint.senderCreator()));
-        Core account = Core(factory.create4337(initial, 0));
+        Core account = Core(factory.createProxy(initial, 0));
         SetupWallet wallet = new SetupWallet();
         address wrong = address(new DifferentLayout());
-        assertEq(PACE_KEYSTORE.readKey(predicted).proofVerifier, SECP256K1_VERIFIER);
+        bytes32 header = vm.load(predicted, KEY_SLOT);
+        assertEq(address(bytes20(header)), SECP256K1_VERIFIER);
         vm.startPrank(predicted);
         vm.expectRevert(abi.encodeWithSelector(Core.InvalidImplementation.selector, wrong));
         account.migrate(wrong, "");
@@ -145,7 +139,7 @@ contract GenericBootloaderTest is Setup {
         account.migrate(address(wallet), abi.encodeCall(wallet.changePolicy, ()));
         vm.expectRevert(Core.SignerChanged.selector);
         account.migrate(address(wallet), abi.encodeCall(wallet.changeFrameVerifier, ()));
-        assertEq(PACE_KEYSTORE.readKey(predicted).proofVerifier, SECP256K1_VERIFIER);
+        assertEq(vm.load(predicted, KEY_SLOT), header);
         vm.expectRevert(Core.UpdateNonceChanged.selector);
         account.migrate(address(wallet), abi.encodeCall(wallet.nestedMigration, (address(implementation))));
         assertEq(account.updateNonce(), 0);
@@ -172,7 +166,7 @@ contract GenericBootloaderTest is Setup {
         address predicted = factory.getAddress(list, 0);
         vm.prank(address(entryPoint.senderCreator()));
         vm.expectPartialRevert(Core.InvalidKey.selector);
-        factory.create4337(list, 0);
+        factory.createProxy(list, 0);
         assertEq(predicted.code.length, 0);
     }
 }

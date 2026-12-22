@@ -3,7 +3,7 @@ pragma solidity ^0.8.28;
 
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
-import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
+import {LeanAccount} from "../src/LeanAccount.sol";
 import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {IFrameVerifier} from "../src/interfaces/IFrameVerifier.sol";
 import {IVerifier} from "../src/interfaces/IVerifier.sol";
@@ -34,8 +34,8 @@ contract ERC1271Test is FrameSetup {
     }
 
     function test_messageBindsAccountChainAndHashButAllowsAnyCaller() public {
-        LeanAccountWith4337 account = _create(_single());
-        LeanAccountWith4337 vault = _create(_single());
+        LeanAccount account = _create(_single());
+        LeanAccount vault = _create(_single());
         bytes32 domain = keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
@@ -62,19 +62,19 @@ contract ERC1271Test is FrameSetup {
     function test_emptyPolicyMalformedProofsAndMissingEvmVerifierReturnFailure() public {
         assertEq(implementation.isValidSignature(HASH, ""), INVALID);
         assertEq(implementation.isValidSignature(HASH, hex"01"), INVALID);
-        LeanAccountWith4337 account = _create(_single());
+        LeanAccount account = _create(_single());
         assertEq(account.isValidSignature(HASH, ""), INVALID);
         assertEq(account.isValidSignature(HASH, hex"004100"), INVALID);
 
         Core.Signer memory list = _single();
         list.verifier = IVerifier(address(new ClaimOnlyVerifier()));
-        LeanAccountWith4337 claimOnly = _create(list);
+        LeanAccount claimOnly = _create(list);
         bytes memory proof = _ecdsa(aliceKey, claimOnly.messageHash(HASH));
         assertEq(claimOnly.isValidSignature(HASH, proof), INVALID);
     }
 
     function test_claimModeOutsideFramesReturnsFailure() public {
-        LeanAccountWith4337 account = _create(_single());
+        LeanAccount account = _create(_single());
         // Run the deployed helper on an EVM where HASCLAIM halts exceptionally.
         bytes4 result = account.isValidSignature{gas: 200_000}(HASH, hex"01");
         assertEq(result, INVALID);
@@ -84,8 +84,8 @@ contract ERC1271Test is FrameSetup {
     function test_samePqSignatureWorksInlineAndAsTransactionLocalClaim() public {
         LeanSphincsSigner.Key memory key = _key("order");
         Core.Signer memory list = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        LeanAccountWith4337 account = _create(list);
-        LeanAccountWith4337 vault = _create(list);
+        LeanAccount account = _create(list);
+        LeanAccount vault = _create(list);
         bytes32 digest = account.messageHash(HASH);
         bytes memory pq = key.sign(digest, 0);
         assertEq(account.isValidSignature(HASH, pq), VALID);
@@ -110,7 +110,7 @@ contract ERC1271Test is FrameSetup {
     }
 
     function test_messageClaimIsIndependentOfSenderApprovalAndSurvivesMigration() public {
-        LeanAccountWith4337 account = _create(_single());
+        LeanAccount account = _create(_single());
         vm.etch(frameHelper, address(new ModeledFrameHelper(model)).code);
         _proveEcdsa(aliceKey, 0, _begin(address(account)));
         _verify(address(account), APPROVE_EXECUTION_AND_PAYMENT);
@@ -141,7 +141,7 @@ contract ERC1271Test is FrameSetup {
 
     function test_claimModeChecksDelegatedAccountAndRejectsLegacyAdapters() public {
         _delegate(address(implementation));
-        LeanAccountWith4337 account = LeanAccountWith4337(payable(alice));
+        LeanAccount account = LeanAccount(payable(alice));
         vm.etch(frameHelper, address(new ModeledFrameHelper(model)).code);
         _proveEcdsa(aliceKey, 0, _begin(alice));
         vm.prank(alice);
@@ -158,7 +158,7 @@ contract ERC1271Test is FrameSetup {
     }
 
     function test_messageAndUserOpAreIndependentAndPaymentKeepsMessageValid() public {
-        LeanAccountWith4337 account = _create(_single());
+        LeanAccount account = _create(_single());
         PackedUserOperation memory op = _pay(account, 1 ether);
         bytes32 hash = entryPoint.getUserOpHash(op);
         bytes memory proof = _ecdsa(aliceKey, account.messageHash(hash));
@@ -172,7 +172,7 @@ contract ERC1271Test is FrameSetup {
     }
 
     function test_restoringSignerRestoresSignatureValidity() public {
-        LeanAccountWith4337 account = _create(_single());
+        LeanAccount account = _create(_single());
         bytes memory proof = _ecdsa(aliceKey, account.messageHash(HASH));
         assertEq(account.isValidSignature(HASH, proof), VALID);
 
@@ -192,7 +192,7 @@ contract ERC1271Test is FrameSetup {
     }
 
     function test_messageSurvivesFailedMigrationAndRoundTripBetweenImplementations() public {
-        LeanAccountWith4337 account = _create(_single());
+        LeanAccount account = _create(_single());
         SetupWallet other = new SetupWallet();
         bytes32 digest = account.messageHash(HASH);
         bytes memory proof = _ecdsa(aliceKey, digest);
