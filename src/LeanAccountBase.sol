@@ -6,8 +6,7 @@ import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {FrameClaims, Claim} from "./libraries/FrameClaims.sol";
 import {IPortableImplementation} from "./interfaces/IPortableImplementation.sol";
-import {SIGNER_STORAGE} from "./interfaces/IPortableAccountCore.sol";
-import {AccountKey} from "./libraries/AccountKey.sol";
+import {AccountKey, PACE_ID} from "./libraries/AccountKey.sol";
 import {IVerifier} from "./interfaces/IVerifier.sol";
 import {PortableAccountCore} from "./PortableAccountCore.sol";
 import {FrameCode} from "./libraries/FrameCode.sol";
@@ -54,7 +53,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
                 return 0xffffffff;
             }
         }
-        return SignerValidation.verify(signer(), messageHash(hash), signature)
+        return SignerValidation.verify(_currentSigner(), messageHash(hash), signature)
             ? IERC1271.isValidSignature.selector
             : bytes4(0xffffffff);
     }
@@ -80,12 +79,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         require(_isDelegated(), NotPortableAccount());
         Claim memory claim = FrameClaims.resolve(initial);
         _requireClaim(claim, bytes32(0));
-        if (AccountKey.isSet()) {
-            require(AccountKey.matches(claim), SignerChanged());
-            _installAdapter(initial, claim.messageLength);
-        } else {
-            _replaceSigner(initial, claim);
-        }
+        _replaceSigner(initial, claim);
     }
 
     /// @notice Both keys must prove the same Frame transaction.
@@ -115,7 +109,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
     function checkSigner(Signer calldata current) external view returns (bytes32) {
         require(address(this) == IMPLEMENTATION, NotPortableAccount());
         FrameClaims.resolve(current);
-        return SIGNER_STORAGE;
+        return PACE_ID;
     }
 
     function _authorizeMigration() internal virtual override onlySelf {
@@ -146,19 +140,14 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         return FrameClaims.lookup(verifier, key);
     }
 
-    /// @dev Transaction proofs use the stored protocol key directly, just like EIP-8141.
-    ///      Explicit ERC-1271 claims must also match the enrolled adapter's message format.
+    /// @dev Option 2 commits to the exact proof verifier, key and message width.
     function _requireCurrentClaim(bytes32 digest) private view {
-        Layout storage layout = _layout();
-        require(address(layout.adapter) != address(0), NoSigner());
-        Claim memory claim;
-        if (digest == 0) {
-            (claim.verifier, claim.key) = AccountKey.read();
-            claim.messageLength = layout.messageLength;
-        } else {
-            claim = FrameClaims.resolve(signer());
+        Claim memory claim = _activeClaim();
+        require(claim.verifier != address(0), NoSigner());
+        if (digest != 0) {
             require(
-                claim.messageLength == layout.messageLength && AccountKey.matches(claim), AccountKey.InvalidAccountKey()
+                AccountKey.id(FrameClaims.resolve(_signerFrom(claim))) == AccountKey.id(claim),
+                AccountKey.InvalidAccountKey()
             );
         }
         _requireClaim(claim, digest);
@@ -166,8 +155,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
 
     function _requireClaim(Claim memory claim, bytes32 digest) private view {
         require(
-            _instruction(FrameClaims.query(claim, digest)) == bytes32(uint256(1))
-                || (digest == 0 && _instruction(FrameClaims.alternateTransactionQuery(claim)) == bytes32(uint256(1))),
+            _instruction(FrameClaims.query(claim, digest)) == bytes32(uint256(1)),
             MissingClaim(claim.verifier, keccak256(claim.key))
         );
     }

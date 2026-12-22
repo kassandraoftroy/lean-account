@@ -7,7 +7,7 @@ import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOper
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {LowLevelCall} from "@openzeppelin/contracts/utils/LowLevelCall.sol";
 import {PortableAccountCore} from "../../src/PortableAccountCore.sol";
-import {SIGNER_STORAGE} from "../../src/interfaces/IPortableAccountCore.sol";
+import {PACE_ID} from "../../src/libraries/AccountKey.sol";
 import {IPortableImplementation} from "../../src/interfaces/IPortableImplementation.sol";
 import {IExecution4337} from "../../src/interfaces/IExecution4337.sol";
 import {SignerValidation} from "../../src/libraries/SignerValidation.sol";
@@ -23,7 +23,7 @@ contract PaymentWallet is PortableAccountCore, IAccount, IPortableImplementation
 
     function checkSigner(Signer calldata current) external view returns (bytes32) {
         require(current.verifier.isKey(current.key));
-        return SIGNER_STORAGE;
+        return PACE_ID;
     }
 
     function supportsExecution4337(address caller, bytes4 selector) external view returns (bool) {
@@ -35,7 +35,7 @@ contract PaymentWallet is PortableAccountCore, IAccount, IPortableImplementation
         returns (uint256)
     {
         require(msg.sender == ENTRY_POINT);
-        if (!SignerValidation.verify(signer(), hash, op.signature)) return 1;
+        if (!SignerValidation.verify(_currentSigner(), hash, op.signature)) return 1;
         if (missingFunds != 0) LowLevelCall.callNoReturn(msg.sender, missingFunds, "");
         return 0;
     }

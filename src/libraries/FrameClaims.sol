@@ -40,12 +40,6 @@ library FrameClaims {
             && keccak256(bytes.concat(new bytes(claimKey.length - key.length), key)) == keccak256(claimKey);
     }
 
-    /// @dev EIP-8141 proves_key accepts either width for the transaction hash.
-    function alternateTransactionQuery(Claim memory claim) internal pure returns (bytes memory) {
-        uint8 alternate = claim.messageLength == 32 ? 40 : 32;
-        return query(Claim(claim.verifier, alternate, claim.key), bytes32(0));
-    }
-
     function query(Claim memory claim, bytes32 digest) internal pure returns (bytes memory input) {
         // forge-lint: disable-next-line(unsafe-typecast): resolve limits the key to 64 bytes.
         uint8 keyLength = uint8(claim.key.length);

@@ -4,12 +4,17 @@ pragma solidity ^0.8.28;
 import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
-import {IPortableAccountCore, SIGNER_STORAGE} from "./interfaces/IPortableAccountCore.sol";
+import {TransientSlot} from "@openzeppelin/contracts/utils/TransientSlot.sol";
+import {IPortableAccountCore} from "./interfaces/IPortableAccountCore.sol";
+import {IKeyUpdateGuard} from "./interfaces/IPACEKeystore.sol";
 import {IPortableImplementation} from "./interfaces/IPortableImplementation.sol";
-import {AccountKey} from "./libraries/AccountKey.sol";
+import {AccountKey, PACE_STORAGE, PACE_ID} from "./libraries/AccountKey.sol";
 import {Claim} from "./libraries/FrameClaims.sol";
 
-abstract contract PortableAccountCore is IPortableAccountCore {
+abstract contract PortableAccountCore is IPortableAccountCore, IKeyUpdateGuard {
+    using TransientSlot for *;
+
+    bytes32 private constant WRITING_KEY = keccak256("leanaccount.transient.WritingKey");
     address internal immutable IMPLEMENTATION = address(this);
 
     modifier onlySelf() {
@@ -21,12 +26,28 @@ abstract contract PortableAccountCore is IPortableAccountCore {
         return IMPLEMENTATION;
     }
 
-    function signer() public view returns (Signer memory current) {
+    function _currentSigner() internal view returns (Signer memory) {
+        return _signerFrom(_activeClaim());
+    }
+
+    function _signerFrom(Claim memory claim) internal view returns (Signer memory current) {
+        if (claim.verifier == address(0)) return current;
         Layout storage layout = _layout();
-        // A key left by a previous delegation cannot initialize this wallet.
-        if (address(layout.adapter) == address(0)) return current;
-        (, bytes memory key) = AccountKey.read();
-        return Signer(layout.adapter, Bytes.slice(key, key.length - layout.keyLength));
+        return Signer(layout.adapter, Bytes.slice(claim.key, claim.key.length - layout.keyLength));
+    }
+
+    /// @dev Neither a stale wallet cache nor an external row on its own activates a wallet.
+    function _activeClaim() internal view returns (Claim memory claim) {
+        Layout storage layout = _layout();
+        if (address(layout.adapter) == address(0)) return claim;
+        (claim.verifier, claim.key) = AccountKey.read();
+        claim.messageLength = layout.messageLength;
+        require(AccountKey.registered(address(layout.adapter), claim), SignerChanged());
+    }
+
+    /// @dev Only the mock uses this callback. Ordinary execution cannot replace the row directly.
+    function isKeyUpdateAuthorized() external view returns (bool) {
+        return WRITING_KEY.asBoolean().tload();
     }
 
     /// @inheritdoc IPortableAccountCore
@@ -36,7 +57,7 @@ abstract contract PortableAccountCore is IPortableAccountCore {
 
     function _layout() internal pure returns (Layout storage layout) {
         assembly ("memory-safe") {
-            layout.slot := SIGNER_STORAGE
+            layout.slot := PACE_STORAGE
         }
     }
 
@@ -44,29 +65,33 @@ abstract contract PortableAccountCore is IPortableAccountCore {
         require(address(this) != IMPLEMENTATION && address(_layout().adapter) == address(0), AlreadyInitialized());
     }
 
-    /// @dev Store the same claim the caller checked. The ERC-7913 adapter and
-    /// original length let signer() undo any left-padding without a second copy.
+    /// @dev Constructors have no runtime to call back. Live wallets allow the write only here.
     function _replaceSigner(Signer memory next, Claim memory claim) internal {
-        Signer memory previous = signer();
-        if (address(previous.verifier) != address(0)) {
+        Signer memory previous = _currentSigner();
+        bool first = address(previous.verifier) == address(0);
+        if (!first) {
             ++_layout().updateNonce;
             emit SignerRemoved(previous.verifier, previous.key);
         }
-        AccountKey.store(claim);
-        _installAdapter(next, claim.messageLength);
-    }
+        bool live = address(this).code.length != 0;
+        if (live) WRITING_KEY.asBoolean().tstore(true);
+        AccountKey.register(address(next.verifier), claim, first);
+        if (live) WRITING_KEY.asBoolean().tstore(false);
 
-    /// @dev A keyed account can activate a wallet without rewriting the native key.
-    function _installAdapter(Signer memory next, uint8 messageLength) internal {
+        AccountKey.cache(claim);
         Layout storage layout = _layout();
         layout.adapter = next.verifier;
         // forge-lint: disable-next-line(unsafe-typecast): a reversible key fits in the 64-byte claim.
         layout.keyLength = uint8(next.key.length);
-        layout.messageLength = messageLength;
+        layout.messageLength = claim.messageLength;
         emit SignerAdded(next.verifier, next.key);
     }
 
     function _authorizeMigration() internal virtual;
+
+    /// @dev A source wallet can reject destinations that would drop outstanding commitments.
+    ///      Standalone rotation never enters this hook. The reference wallet has no commitments.
+    function _checkMigration(address target) internal view virtual {}
 
     /// @inheritdoc IPortableAccountCore
     function migrate(address target, bytes calldata initData) external {
@@ -84,6 +109,7 @@ abstract contract PortableAccountCore is IPortableAccountCore {
 
     /// @dev Check and configure the destination while the current implementation is still active.
     function _prepareMigration(address target, bytes calldata initData) internal {
+        _checkMigration(target);
         // Reject delegation designators without loading the entire destination runtime into memory.
         uint256 prefix;
         assembly ("memory-safe") {
@@ -92,10 +118,10 @@ abstract contract PortableAccountCore is IPortableAccountCore {
         }
         require(target.code.length != 0 && prefix != 0xef, InvalidImplementation(target));
 
-        Signer memory current = signer();
+        Signer memory current = _currentSigner();
         require(address(current.verifier) != address(0), NoSigner());
         try IPortableImplementation(target).checkSigner(current) returns (bytes32 layoutId) {
-            require(layoutId == SIGNER_STORAGE, InvalidImplementation(target));
+            require(layoutId == PACE_ID, InvalidImplementation(target));
         } catch {
             revert InvalidImplementation(target);
         }
@@ -112,9 +138,9 @@ abstract contract PortableAccountCore is IPortableAccountCore {
     }
 
     function _policyHash() private view returns (bytes32) {
-        (address verifier, bytes memory key) = AccountKey.read();
+        Claim memory claim = _activeClaim();
         Layout storage layout = _layout();
-        return keccak256(abi.encode(layout.adapter, layout.keyLength, layout.messageLength, verifier, key));
+        return keccak256(abi.encode(layout.adapter, layout.keyLength, claim));
     }
 
     receive() external payable virtual {}

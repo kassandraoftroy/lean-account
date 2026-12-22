@@ -273,7 +273,7 @@ contract VerifiersTest is Setup {
         assertGt(inLeanSphincs[0x20], 0, "KECCAK256");
     }
 
-    /// Persistent account state belongs to the proxy.
+    /// Persistent account state belongs to the proxy and its keystore row.
     function test_theFactoryReadsAndWritesNoPersistentStorage() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);

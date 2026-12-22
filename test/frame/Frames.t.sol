@@ -469,11 +469,10 @@ contract FramesTest is FrameSetup {
         _verify(account, APPROVE_EXECUTION_AND_PAYMENT);
         assertTrue(model.senderApproved());
 
-        // Like the protocol, accept a full 40-byte transaction hash from the same verifier.
+        // The row id commits to the 32-byte width even if this verifier accepts both.
         _begin(address(account));
         model.proofFrame40(proofVerifier, abi.encode(thirdKey), 0, 0, "");
-        _verify(account, APPROVE_EXECUTION_AND_PAYMENT);
-        assertTrue(model.senderApproved());
+        _verifyReverts(account, APPROVE_EXECUTION_AND_PAYMENT, _missing(proofVerifier, keccak256(abi.encode(thirdKey))));
     }
 
     function test_transactionProofWidthsDoNotRelaxERC1271() public {

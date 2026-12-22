@@ -18,15 +18,20 @@ contract Validation4337Test is Setup {
         return _signer(ecdsaVerifier, abi.encodePacked(owner));
     }
 
-    function _digest(PackedUserOperation memory op, bytes memory update) private view returns (bytes32) {
+    function _digest(PackedUserOperation memory op, bytes memory update, Core.Signer memory current)
+        private
+        view
+        returns (bytes32)
+    {
         LeanAccount account = LeanAccount(payable(op.sender));
-        return account.validationUpdateHash(
-            op.sender, account.updateNonce(), account.signer(), entryPoint.getUserOpHash(op), update
-        );
+        return
+            account.validationUpdateHash(
+                op.sender, account.updateNonce(), current, entryPoint.getUserOpHash(op), update
+            );
     }
 
     function _sign(PackedUserOperation memory op, bytes memory update) private view {
-        op.signature = _updateSignature(update, _ecdsa(aliceKey, _digest(op, update)));
+        op.signature = _updateSignature(update, _ecdsa(aliceKey, _digest(op, update, _owner(alice))));
     }
 
     function _expectRejection(uint256 index, bytes memory reason) private {
@@ -137,7 +142,9 @@ contract Validation4337Test is Setup {
         PackedUserOperation memory op = _pay(account, 20 ether);
         // Two PQ proofs exceed the public mempool size limit. Submit directly to the EntryPoint.
         bytes memory update = bytes.concat(bytes20(address(target)), abi.encode(next, proof));
-        op.signature = _updateSignature(update, original.sign(_digest(op, update), 0));
+        op.signature = _updateSignature(
+            update, original.sign(_digest(op, update, _leanSphincsSigner(original.pkSeed, original.pkRoot)), 0)
+        );
         assertGt(abi.encode(op).length, 8192);
         emit log_named_uint("PQ rotation, migration and payment bytes", abi.encode(op).length);
         _handleFailedExecution(op);

@@ -2,12 +2,11 @@
 pragma solidity ^0.8.28;
 
 import {CommonBase} from "forge-std/Base.sol";
-import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
-import {DEFAULT_ACCOUNT} from "../../src/Bootloader.sol";
-import {KEY_SLOT} from "../../src/libraries/AccountKey.sol";
+import {IPACEKeystore, DEFAULT_PQ_ACCOUNT_DELEGATE} from "../../src/interfaces/IPACEKeystore.sol";
+import {PACE_KEYSTORE} from "../../src/libraries/AccountKey.sol";
 
 /// @notice Model the EIP-8141 and EIP-7851 instructions used by the accounts. The model
 ///         runs PROOF verifiers, answers frame queries, records approvals and tracks pending delegations.
@@ -152,53 +151,61 @@ contract FrameModel is CommonBase {
         pendingDelegate[msg.sender] = delegate;
     }
 
-    /// The default code checks either transaction claim. No adapter or message length is stored.
-    function _provesKey(address verifier, bytes memory key) private view returns (bool) {
-        return
-            hasClaim(verifier, key, 0)
-                || claims[keccak256(abi.encode(transaction, verifier, _claim(key, new bytes(40))))];
+    /// EIPs#12993, restricted to one entry: authenticator || verifier || k || m || key.
+    function _parseKey(bytes calldata data) private pure returns (IPACEKeystore.Signer memory row) {
+        require(data.length >= 42, Invalid("truncated key data"));
+        address authenticator = address(bytes20(data[:20]));
+        uint256 k = uint8(data[40]);
+        uint256 m = uint8(data[41]);
+        require(authenticator != address(0) && k >= 32 && k <= 64 && data.length == 42 + k, Invalid("bad key data"));
+        require((m == 32 || m == 40) && keccak256(data[42:]) != keccak256(new bytes(k)), Invalid("bad claim"));
+        return IPACEKeystore.Signer(keccak256(data[20:]), bytes12(0), authenticator);
     }
 
-    /// Decode the protocol words directly, independently of the wallet implementation.
-    function _requireKey(address account) private view {
-        bytes32 first = vm.load(account, KEY_SLOT);
-        uint256 k = uint8(first[20]);
-        require(k >= 32 && k <= 64, Invalid("invalid account key length"));
-        bytes memory data = abi.encodePacked(first, vm.load(account, bytes32(uint256(KEY_SLOT) + 1)));
-        if (k > 43) data = bytes.concat(data, vm.load(account, bytes32(uint256(KEY_SLOT) + 2)));
-        require(_provesKey(address(bytes20(first)), Bytes.slice(data, 21, 21 + k)), Invalid("missing account claim"));
+    /// The protocol reads two slots directly. Neither the keystore nor the authenticator runs.
+    function _requireKey(address account, bytes calldata data) private view {
+        IPACEKeystore.Signer memory row = _parseKey(data);
+        bytes32 count = keccak256(abi.encode(account, uint256(0)));
+        bytes32 slot = keccak256(abi.encode(account, keccak256(abi.encode(row.id, uint256(2)))));
+        require(vm.load(address(PACE_KEYSTORE), count) == bytes32(uint256(1)), Invalid("expected one key"));
+        // Compare the entire word to enforce config == 0 as well as the expected authenticator.
+        require(
+            vm.load(address(PACE_KEYSTORE), slot) == bytes32(uint256(uint160(row.authenticator))), Invalid("wrong row")
+        );
+        address verifier = address(bytes20(data[20:40]));
+        bytes memory claim = bytes.concat(data[40:], new bytes(uint8(data[41])));
+        require(claims[keccak256(abi.encode(transaction, verifier, claim))], Invalid("missing account claim"));
     }
 
-    /// Empty VERIFY on an account delegated to the EIP-8141 default code.
+    /// Native VERIFY supplies key_data, including the exact message width committed to by the row.
     function verifyNative(address account, uint256 flags, bytes calldata data) external {
         verifyFrame(flags);
-        require(pendingDelegate[account] == DEFAULT_ACCOUNT && data.length == 0, Invalid("bad native VERIFY"));
-        _requireKey(account);
+        require(pendingDelegate[account] == DEFAULT_PQ_ACCOUNT_DELEGATE, Invalid("bad native VERIFY"));
+        _requireKey(account, data);
         _approve(account, allowedScope);
     }
 
-    /// Model only the keyed account's set-delegate and set-key SENDER operations, targeting itself.
+    /// Model the default PQ account's packed SENDER operations targeting itself.
     function nativeSender(bytes calldata data) external {
         require(
-            senderApproved && payer != address(0) && pendingDelegate[sender] == DEFAULT_ACCOUNT,
-            Invalid("not an approved keyed sender")
+            senderApproved && payer != address(0) && pendingDelegate[sender] == DEFAULT_PQ_ACCOUNT_DELEGATE,
+            Invalid("not an approved native sender")
         );
-        if (data.length == 21 && data[0] == 0x00) {
-            address delegate = address(bytes20(data[1:]));
-            require(delegate != address(0) && delegate != DEFAULT_ACCOUNT, Invalid("invalid delegate"));
-            _requireKey(sender);
+        require(data.length >= 4, Invalid("missing selector"));
+        if (bytes4(data[:4]) == bytes4(keccak256("setDelegate(address)"))) {
+            require(data.length == 24, Invalid("bad setDelegate length"));
+            address delegate = address(bytes20(data[4:]));
+            require(delegate != address(0), Invalid("invalid delegate"));
             pendingDelegate[sender] = delegate;
             return;
         }
-        require(data.length >= 53 && data.length <= 85 && data[0] == 0x01, Invalid("bad set-key"));
-        _requireKey(sender);
-        address verifier = address(bytes20(data[1:21]));
-        bytes calldata key = data[21:];
-        require(_provesKey(verifier, key), Invalid("missing new key claim"));
-        vm.store(sender, KEY_SLOT, bytes32(abi.encodePacked(verifier, uint8(key.length), key)));
-        vm.store(sender, bytes32(uint256(KEY_SLOT) + 1), bytes32(key[11:]));
-        // A shorter key leaves the old third word untouched.
-        if (key.length > 43) vm.store(sender, bytes32(uint256(KEY_SLOT) + 2), bytes32(key[43:]));
+        require(bytes4(data[:4]) == bytes4(keccak256("register(bytes)")), Invalid("bad register selector"));
+        IPACEKeystore.Signer[] memory rows = new IPACEKeystore.Signer[](1);
+        rows[0] = _parseKey(data[4:]);
+        vm.prank(sender);
+        PACE_KEYSTORE.setSigners(rows);
+        // Missing proof reverts the entire registration, including the write.
+        _requireKey(sender, data[4:]);
     }
 
     /// For the tests: SETSELFDELEGATE halts whatever the address.

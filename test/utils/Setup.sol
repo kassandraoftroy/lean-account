@@ -13,6 +13,8 @@ import {IVerifier} from "../../src/interfaces/IVerifier.sol";
 import {LeanAccount} from "../../src/LeanAccount.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {UniversalAccountFactory} from "../../src/UniversalAccountFactory.sol";
+import {PACE_KEYSTORE, PACE_STORAGE} from "../../src/libraries/AccountKey.sol";
+import {Claim, FrameClaims} from "../../src/libraries/FrameClaims.sol";
 import {DefaultVerifiers} from "../../src/libraries/DefaultVerifiers.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ILeanSphincs} from "lean-sphincs/ILeanSphincs.sol";
@@ -67,7 +69,9 @@ abstract contract Setup is Test {
     uint256 aliceKey;
 
     function setUp() public virtual {
-        new Deploy().deployVerifiers();
+        Deploy script = new Deploy();
+        script.deployVerifiers();
+        script.deployMockKeystore();
         frameHelper = _deploy(FrameCode.FRAME_HELPER);
         vm.setNonce(ENTRY_POINT_V09, 1);
         deployCodeTo("EntryPoint.sol:EntryPoint", ENTRY_POINT_V09);
@@ -148,9 +152,18 @@ abstract contract Setup is Test {
     }
 
     function _assertSigner(IPortableAccountCore account, IPortableAccountCore.Signer memory expected) internal view {
-        IPortableAccountCore.Signer memory current = account.signer();
-        assertEq(address(current.verifier), address(expected.verifier), "verifier");
-        assertEq(current.key, expected.key, "key");
+        Claim memory claim = FrameClaims.resolve(expected);
+        bytes32 id =
+            keccak256(abi.encodePacked(claim.verifier, uint8(claim.key.length), claim.messageLength, claim.key));
+        assertTrue(PACE_KEYSTORE.isRegistered(address(account), id, address(expected.verifier)), "active signer");
+        uint256 metadata = uint256(vm.load(address(account), PACE_STORAGE));
+        assertEq(address(uint160(metadata)), address(expected.verifier), "wallet adapter");
+        assertEq(uint8(metadata >> 160), expected.key.length, "wallet key length");
+        assertEq(uint8(metadata >> 168), claim.messageLength, "wallet message length");
+    }
+
+    function _assertInactive(IPortableAccountCore account) internal view {
+        assertEq(vm.load(address(account), PACE_STORAGE), bytes32(0), "unexpected wallet activation");
     }
 
     // ------------------------------------------------------------------ user operations

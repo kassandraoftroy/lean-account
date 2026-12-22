@@ -160,7 +160,7 @@ contract LeanAccount is LeanAccountBase, IAccount, ERC7821, IExecution4337 {
     ///      Authenticate every byte before decoding the optional rotation or writing any state.
     function _validateSignature(PackedUserOperation calldata op, bytes32 userOpHash) internal returns (uint256) {
         bytes calldata sig = op.signature;
-        Signer memory current = signer();
+        Signer memory current = _currentSigner();
         if (sig.length >= 4 && bytes4(sig[:4]) == UPDATE_VERSION) {
             if (sig.length < 8) return 1;
             uint256 end = 8 + uint256(uint32(bytes4(sig[4:8])));

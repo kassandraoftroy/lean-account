@@ -2,14 +2,46 @@
 pragma solidity ^0.8.28;
 
 import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
+import {IPACEKeystore} from "../interfaces/IPACEKeystore.sol";
+import {IPortableAccountCore as Core} from "../interfaces/IPortableAccountCore.sol";
 import {Claim} from "./FrameClaims.sol";
 
-// EIP-8141 account key, ERC-7201 namespace eip8141.key.
+// Zero-salt CREATE2 deployment of the mock. The proposed protocol address is unassigned.
+IPACEKeystore constant PACE_KEYSTORE = IPACEKeystore(0x60f0Fa5e97b9B3c1582871B2706137d5dd82FCde);
+// ERC-7201 namespace leanaccount.storage.PACE. Bind wallet compatibility to this keystore.
+bytes32 constant PACE_STORAGE = 0x34b58a37f1994de7f8a3377f840f7d6b7e60e5ec6d5d311c7ab2d53fee4f3c00;
+bytes32 constant PACE_ID = keccak256(abi.encode(PACE_STORAGE, PACE_KEYSTORE));
+
+// Programmable wallets cache the preimage in the EIP-8141 layout. Option 2 has no local key.
 bytes32 constant KEY_SLOT = 0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500;
 
-/// @dev The protocol reads verifier (20 bytes) || length (1 byte) || key (32..64 bytes).
+/// @dev Only a matching keystore row authorizes use of the cached public key.
 library AccountKey {
     error InvalidAccountKey();
+    error WrongRegisteredKey();
+
+    /// @dev One entry from EIPs#12993. The authenticator is a separate field of the row.
+    function id(Claim memory claim) internal pure returns (bytes32) {
+        // forge-lint: disable-next-line(unsafe-typecast): a validated key is 32 to 64 bytes.
+        return keccak256(abi.encodePacked(claim.verifier, uint8(claim.key.length), claim.messageLength, claim.key));
+    }
+
+    function registered(address authenticator, Claim memory claim) internal view returns (bool) {
+        return PACE_KEYSTORE.isRegistered(address(this), id(claim), authenticator);
+    }
+
+    /// @dev Register from the account itself. A delegated wallet must adopt an existing row unchanged.
+    ///      Assume a sender-specific keystore exception for ERC-7562, including account creation.
+    function register(address authenticator, Claim memory claim, bool first) internal {
+        if (first && address(this).code.length != 0 && PACE_KEYSTORE.rowCount(address(this)) != 0) {
+            require(registered(authenticator, claim), Core.SignerChanged());
+            return;
+        }
+        IPACEKeystore.Signer[] memory signers = new IPACEKeystore.Signer[](1);
+        signers[0] = IPACEKeystore.Signer(id(claim), 0, authenticator);
+        PACE_KEYSTORE.setSigners(signers);
+        require(registered(authenticator, claim), WrongRegisteredKey());
+    }
 
     function _words() private pure returns (bytes32[3] storage words) {
         assembly ("memory-safe") {
@@ -17,18 +49,9 @@ library AccountKey {
         }
     }
 
-    function isSet() internal view returns (bool) {
-        return _words()[0] != 0;
-    }
-
-    function matches(Claim memory claim) internal view returns (bool) {
-        (address verifier, bytes memory key) = read();
-        return claim.verifier == verifier && keccak256(claim.key) == keccak256(key);
-    }
-
     /// @dev FrameClaims.resolve bounds the length. Zero padding fills the final word.
     ///      Leave the third slot untouched when the key fits in two words.
-    function store(Claim memory claim) internal {
+    function cache(Claim memory claim) internal {
         uint256 length = claim.key.length;
         // forge-lint: disable-next-line(unsafe-typecast): FrameClaims.resolve bounds the length.
         bytes memory row = abi.encodePacked(claim.verifier, uint8(length), claim.key, bytes32(0));

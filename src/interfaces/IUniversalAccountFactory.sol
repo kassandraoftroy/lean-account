@@ -17,6 +17,7 @@ interface IUniversalAccountFactory {
     /// @dev Assumed transaction context, available inside CREATE2 as well as at the factory.
     function isFrameTransaction() external view returns (bool);
 
+    function nativeDelegate() external view returns (address);
     function implementation() external view returns (address);
     function frameHelper() external view returns (address);
 }

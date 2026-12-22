@@ -17,9 +17,9 @@ import {IERC721Receiver} from "@openzeppelin/contracts/token/ERC721/IERC721Recei
 import {IERC1155Receiver} from "@openzeppelin/contracts/token/ERC1155/IERC1155Receiver.sol";
 
 import {IVerifier} from "../src/interfaces/IVerifier.sol";
-import {KEY_SLOT} from "../src/libraries/AccountKey.sol";
+import {KEY_SLOT, PACE_STORAGE, PACE_KEYSTORE} from "../src/libraries/AccountKey.sol";
 import {LeanAccount} from "../src/LeanAccount.sol";
-import {IPortableAccountCore, SIGNER_STORAGE} from "../src/interfaces/IPortableAccountCore.sol";
+import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
 import {IFrameVerifier} from "../src/interfaces/IFrameVerifier.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Counter, Setup} from "./utils/Setup.sol";
@@ -97,8 +97,7 @@ contract LeanAccountTest is Setup {
 
         vm.expectRevert(IPortableAccountCore.AlreadyInitialized.selector);
         implementation.initialize4337(mallory);
-        assertEq(address(implementation.signer().verifier), address(0));
-        assertEq(implementation.signer().key.length, 0);
+        _assertInactive(implementation);
 
         LeanAccount bare = LeanAccount(payable(address(new ERC1967Proxy(address(implementation), ""))));
         vm.expectRevert(LeanAccount.NotInitializer.selector);
@@ -604,17 +603,29 @@ contract LeanAccountTest is Setup {
         vm.record();
         assertEq(_validate(account, userOpHash, signatures), SIG_VALIDATION_SUCCESS);
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(account));
-        // The adapter and both words of the 40-byte protocol key live at the sender.
+        // The adapter and both words of the 40-byte key cache live at the sender.
         uint256 mask;
         for (uint256 i = 0; i < reads.length; i++) {
             if (reads[i] == IMPLEMENTATION_SLOT) mask |= 1;
-            else if (reads[i] == SIGNER_STORAGE) mask |= 2;
+            else if (reads[i] == PACE_STORAGE) mask |= 2;
             else if (reads[i] == KEY_SLOT) mask |= 4;
             else if (reads[i] == bytes32(uint256(KEY_SLOT) + 1)) mask |= 8;
             else fail("unexpected account slot");
         }
         assertEq(mask, 15, "expected four sender slots");
         assertEq(writes.length, 0, "writes");
+        (reads, writes) = vm.accesses(address(PACE_KEYSTORE));
+        bytes32 id = keccak256(abi.encodePacked(leanSphincsProof, hex"2828", _publicKey(key)));
+        bytes32 count = keccak256(abi.encode(address(account), uint256(0)));
+        bytes32 row = keccak256(abi.encode(address(account), keccak256(abi.encode(id, uint256(2)))));
+        mask = 0;
+        for (uint256 i; i < reads.length; ++i) {
+            if (reads[i] == count) mask |= 1;
+            else if (reads[i] == row) mask |= 2;
+            else fail("unexpected keystore slot");
+        }
+        assertEq(mask, 3, "expected sender count and active row");
+        assertEq(writes.length, 0, "keystore writes");
         address[5] memory others = [
             address(implementation),
             address(ecdsaVerifier),

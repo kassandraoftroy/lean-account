@@ -7,7 +7,7 @@ import {Deploy} from "../script/Deploy.s.sol";
 import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {LeanAccount} from "../src/LeanAccount.sol";
 import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
-import {KEY_SLOT} from "../src/libraries/AccountKey.sol";
+import {KEY_SLOT, PACE_STORAGE, PACE_KEYSTORE} from "../src/libraries/AccountKey.sol";
 import {DefaultVerifiers} from "../src/libraries/DefaultVerifiers.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
@@ -128,6 +128,8 @@ contract AccountBootloaderTest is Setup {
         _handle(op);
         assertEq(op.sender.code.length, 0);
         assertEq(vm.load(op.sender, KEY_SLOT), bytes32(0));
+        assertEq(vm.load(op.sender, PACE_STORAGE), bytes32(0));
+        assertEq(PACE_KEYSTORE.rowCount(op.sender), 0);
         assertEq(op.sender.balance, 2 ether);
         assertEq(entryPoint.balanceOf(op.sender), 0);
         assertEq(entryPoint.getNonce(op.sender, 0), 0);

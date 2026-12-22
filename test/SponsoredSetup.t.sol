@@ -129,7 +129,7 @@ contract SponsoredSetupTest is Setup {
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _expectFailedOp("AA24 signature error");
         _handle(op);
-        assertEq(address(LeanAccount(payable(alice)).signer().verifier), address(0));
+        _assertInactive(LeanAccount(payable(alice)));
     }
 
     /// EntryPoint preserves successful validation when execution fails. On Prague, setup alone
@@ -163,7 +163,7 @@ contract SponsoredSetupTest is Setup {
             )
         );
         _handle(op);
-        assertEq(address(LeanAccount(payable(alice)).signer().verifier), address(0));
+        _assertInactive(LeanAccount(payable(alice)));
     }
 
     function test_firstUserOperationMustProveTheNewKey() public {
@@ -173,7 +173,7 @@ contract SponsoredSetupTest is Setup {
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _expectFailedOp("AA24 signature error");
         _handle(op);
-        assertEq(address(LeanAccount(payable(alice)).signer().verifier), address(0));
+        _assertInactive(LeanAccount(payable(alice)));
     }
 
     function test_sponsoredSetupRequiresSenderCreator() public {

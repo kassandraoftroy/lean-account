@@ -3,21 +3,17 @@ pragma solidity ^0.8.28;
 
 import {IVerifier} from "./IVerifier.sol";
 
-// ERC-7201 namespace leanaccount.storage.Signer. The key itself lives at eip8141.key.
-bytes32 constant SIGNER_STORAGE = 0x774aa185e783699d488c9663a4a13d536fd83a63b16332fc393afa917d7f9600;
-
 /// @notice Programmable wallets share one signer across transports and implementation changes.
-/// @dev Only the account key at KEY_SLOT is shared with the EIP-8141 default code.
-///      The Solidity ABI and the metadata below are wallet extensions.
+/// @dev The Option 2 default account shares only the external PACE row.
 interface IPortableAccountCore {
     struct Signer {
         IVerifier verifier;
         bytes key;
     }
 
-    /// @dev The adapter consumes the last keyLength bytes of the protocol key.
-    ///      messageLength pins the ERC-1271 claim format. Either transaction hash width is valid.
-    /// @custom:storage-location erc7201:leanaccount.storage.Signer
+    /// @dev The adapter consumes the last keyLength bytes of the cached claim key.
+    ///      The keystore id commits to the verifier, both lengths and the full claim key.
+    /// @custom:storage-location erc7201:leanaccount.storage.PACE
     struct Layout {
         IVerifier adapter;
         uint8 keyLength;
@@ -38,8 +34,6 @@ interface IPortableAccountCore {
     error NotPortableAccount();
     error SignerChanged();
     error UpdateNonceChanged();
-
-    function signer() external view returns (Signer memory);
 
     /// @notice Starts at zero after initialization. Each rotation and each migration adds one.
     ///         Independent of the transport's transaction or UserOperation nonce.

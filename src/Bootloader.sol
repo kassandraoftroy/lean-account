@@ -9,14 +9,12 @@ import {LeanAccount} from "./LeanAccount.sol";
 import {FrameClaims, Claim} from "./libraries/FrameClaims.sol";
 import {AccountKey} from "./libraries/AccountKey.sol";
 
-// EIP-8141's reserved address for delegation to the default code.
-address constant DEFAULT_ACCOUNT = address(0x8141);
-
 /// @notice Creation code only. Neither route leaves a bootloader installed at the address.
 contract Bootloader {
     error WrongFrameSender();
     error UnknownFrameDeployment();
     error MissingNativeClaim();
+    error NativeUnavailable();
     error FrameInstructionFailed();
 
     constructor(Core.Signer memory initial) {
@@ -28,7 +26,7 @@ contract Bootloader {
             bytes32 index = _read(helper, abi.encodePacked(uint8(1), uint256(0x0a)));
             bytes4 selector = bytes4(_read(helper, abi.encodePacked(uint8(6), uint256(0), index)));
             if (selector == IUniversalAccountFactory.createNative.selector) {
-                _installNative(helper, claim);
+                _installNative(factory.nativeDelegate(), helper, initial, claim);
                 // EIP-7851 deposits the pending delegation only for empty initcode output.
                 assembly ("memory-safe") {
                     return(0, 0)
@@ -49,18 +47,15 @@ contract Bootloader {
         bytes32 sender = _read(helper, abi.encodePacked(uint8(1), uint256(0x02)));
         require(sender == bytes32(uint256(uint160(address(this)))), WrongFrameSender());
         claim = FrameClaims.resolve(initial);
-        require(
-            _read(helper, FrameClaims.query(claim, bytes32(0))) == bytes32(uint256(1))
-                || _read(helper, FrameClaims.alternateTransactionQuery(claim)) == bytes32(uint256(1)),
-            MissingNativeClaim()
-        );
+        require(_read(helper, FrameClaims.query(claim, bytes32(0))) == bytes32(uint256(1)), MissingNativeClaim());
     }
 
-    function _installNative(address helper, Claim memory claim) private {
-        AccountKey.store(claim);
+    function _installNative(address delegate, address helper, Core.Signer memory initial, Claim memory claim) private {
+        require(delegate != address(0), NativeUnavailable());
+        // Option 2 reads only the external row. Its VERIFY frame supplies the public key data.
+        AccountKey.register(address(initial.verifier), claim, true);
         // Delegatecall keeps the storage/address context of this creation.
-        (bool ok, bytes memory result) =
-            helper.delegatecall(abi.encodePacked(uint8(5), uint256(uint160(DEFAULT_ACCOUNT))));
+        (bool ok, bytes memory result) = helper.delegatecall(abi.encodePacked(uint8(5), uint256(uint160(delegate))));
         require(ok && result.length == 0, FrameInstructionFailed());
     }
 

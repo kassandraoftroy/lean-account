@@ -3,16 +3,26 @@ pragma solidity ^0.8.28;
 
 import {ThirdScheme, AcceptsEverything} from "./Frames.t.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
-import {Bootloader, DEFAULT_ACCOUNT} from "../../src/Bootloader.sol";
+import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
+import {Bootloader} from "../../src/Bootloader.sol";
 import {IFrameVerifier} from "../../src/interfaces/IFrameVerifier.sol";
-import {KEY_SLOT} from "../../src/libraries/AccountKey.sol";
+import {DEFAULT_PQ_ACCOUNT_DELEGATE} from "../../src/interfaces/IPACEKeystore.sol";
+import {PACE_KEYSTORE, PACE_STORAGE} from "../../src/libraries/AccountKey.sol";
 import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
 import {UniversalAccountFactory} from "../../src/UniversalAccountFactory.sol";
-import {IPortableAccountCore as Core, SIGNER_STORAGE} from "../../src/interfaces/IPortableAccountCore.sol";
+import {IPortableAccountCore as Core} from "../../src/interfaces/IPortableAccountCore.sol";
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {FrameModel, ModeledFrameHelper} from "./FrameModel.sol";
 import {FrameSetup} from "./FrameSetup.sol";
+
+/// Forge cannot install the 0xef0101 marker. Stand in for its recognition by the mock
+/// during register(bytes). FrameModel checks both the old and new proofs.
+contract ModeledNativeRegistration {
+    function isKeyUpdateAuthorized() external view returns (bool) {
+        return msg.sender == address(PACE_KEYSTORE);
+    }
+}
 
 /// Invented for this sketch. Assume an always-available, storage-free transaction type query.
 /// Only the test harness needs to read a model to supply the answer.
@@ -25,6 +35,18 @@ contract FrameContextFactory is UniversalAccountFactory {
 
     function isFrameTransaction() public view override returns (bool) {
         return model.inTransaction();
+    }
+
+    function nativeDelegate() public pure virtual override returns (address) {
+        return DEFAULT_PQ_ACCOUNT_DELEGATE;
+    }
+}
+
+contract UnassignedFactory is FrameContextFactory {
+    constructor(LeanAccount wallet, address helper, FrameModel model_) FrameContextFactory(wallet, helper, model_) {}
+
+    function nativeDelegate() public pure override returns (address) {
+        return address(0);
     }
 }
 
@@ -76,25 +98,39 @@ contract FrameBootloaderTest is FrameSetup {
         model.deployFrame(data);
     }
 
-    function _assertNative(address sender, address verifier, bytes memory key) private view {
-        assertEq(model.pendingDelegate(sender), DEFAULT_ACCOUNT);
-        assertEq(vm.load(sender, SIGNER_STORAGE), bytes32(0));
-        _assertKey(sender, verifier, key);
+    function _ecdsaData() private view returns (bytes memory) {
+        return abi.encodePacked(ecdsaVerifier, SECP256K1_VERIFIER, hex"2020", abi.encode(alice));
     }
 
-    function _assertKey(address sender, address verifier, bytes memory key) private view {
-        bytes memory words =
-            abi.encodePacked(vm.load(sender, KEY_SLOT), vm.load(sender, bytes32(uint256(KEY_SLOT) + 1)));
-        if (key.length > 43) words = bytes.concat(words, vm.load(sender, bytes32(uint256(KEY_SLOT) + 2)));
-        assertEq(words, abi.encodePacked(verifier, uint8(key.length), key, new bytes(words.length - 21 - key.length)));
+    function _pqData(Core.Signer memory signer) private view returns (bytes memory) {
+        return abi.encodePacked(signer.verifier, leanSphincsProof, hex"2828", signer.key);
+    }
+
+    function _rowSlot(address account, bytes memory data) private pure returns (bytes32) {
+        bytes32 id = keccak256(Bytes.slice(data, 20));
+        return keccak256(abi.encode(account, keccak256(abi.encode(id, uint256(2)))));
+    }
+
+    function _countSlot(address account) private pure returns (bytes32) {
+        return keccak256(abi.encode(account, uint256(0)));
+    }
+
+    function _assertNative(address sender, bytes memory data) private view {
+        assertEq(model.pendingDelegate(sender), DEFAULT_PQ_ACCOUNT_DELEGATE);
+        assertEq(vm.load(sender, PACE_STORAGE), bytes32(0));
+        _assertKey(sender, data);
+    }
+
+    function _assertKey(address sender, bytes memory data) private view {
+        assertEq(vm.load(address(PACE_KEYSTORE), _countSlot(sender)), bytes32(uint256(1)));
+        bytes32 expected = bytes32(uint256(uint160(address(bytes20(data)))));
+        assertEq(vm.load(address(PACE_KEYSTORE), _rowSlot(sender, data)), expected);
     }
 
     function _assertNoDeployment(address sender) private view {
         assertEq(model.pendingDelegate(sender), address(0));
-        for (uint256 i; i < 3; ++i) {
-            assertEq(vm.load(sender, bytes32(uint256(KEY_SLOT) + i)), bytes32(0));
-        }
-        assertEq(vm.load(sender, SIGNER_STORAGE), bytes32(0));
+        assertEq(vm.load(address(PACE_KEYSTORE), _countSlot(sender)), bytes32(0));
+        assertEq(vm.load(sender, PACE_STORAGE), bytes32(0));
         assertEq(sender.code.length, 0);
     }
 
@@ -111,9 +147,9 @@ contract FrameBootloaderTest is FrameSetup {
         _prepareNative(factory, 42);
         vm.prank(FRAME_ENTRY_POINT);
         assertEq(factory.createNative(initial, 42), predicted);
-        _assertNative(predicted, leanSphincsProof, initial.key);
+        _assertNative(predicted, _pqData(initial));
         assertEq(predicted.balance, 1 ether);
-        model.verifyNative(predicted, APPROVE_EXECUTION_AND_PAYMENT, "");
+        model.verifyNative(predicted, APPROVE_EXECUTION_AND_PAYMENT, _pqData(initial));
         assertTrue(_senderFrame(recipient, 1, ""));
         assertEq(recipient.balance, 1);
 
@@ -128,7 +164,7 @@ contract FrameBootloaderTest is FrameSetup {
         assertEq(factory.createProxy(initial, 42), predicted);
         assertEq(model.pendingDelegate(predicted), address(0));
         assertEq(LeanAccount(payable(predicted)).implementation(), address(implementation));
-        _assertKey(predicted, leanSphincsProof, initial.key);
+        _assertKey(predicted, _pqData(initial));
         _assertSigner(Core(predicted), initial);
         // The same proof authorizes VERIFY and the first SENDER action on the new proxy.
         _verify(predicted, APPROVE_EXECUTION_AND_PAYMENT);
@@ -151,7 +187,7 @@ contract FrameBootloaderTest is FrameSetup {
         assertEq(recipient.balance, 1);
         assertEq(predicted.codehash, proxyHash);
         assertEq(LeanAccount(payable(predicted)).implementation(), address(implementation));
-        _assertKey(predicted, leanSphincsProof, initial.key);
+        _assertKey(predicted, _pqData(initial));
         _assertSigner(Core(predicted), initial);
     }
 
@@ -180,33 +216,35 @@ contract FrameBootloaderTest is FrameSetup {
         _proveEcdsa(aliceKey, 0, _begin(sender));
         _nativeFrame(initial, 0);
         factory.createNative(initial, 0);
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
+        vm.etch(sender, type(ModeledNativeRegistration).runtimeCode);
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, _ecdsaData());
 
         LeanSphincsSigner.Key memory original = _key("native");
         Core.Signer memory current = _leanSphincsSigner(original.pkSeed, original.pkRoot);
-        bytes memory rotate = abi.encodePacked(hex"01", leanSphincsProof, current.key);
+        bytes memory rotate = abi.encodePacked(bytes4(keccak256("register(bytes)")), _pqData(current));
         vm.expectPartialRevert(FrameModel.Invalid.selector);
         model.nativeSender(rotate);
-        _assertNative(sender, SECP256K1_VERIFIER, abi.encode(alice));
+        _assertNative(sender, _ecdsaData());
 
         bytes32 digest = _begin(sender);
         _proveEcdsa(aliceKey, 0, digest);
         _proveLeanSphincs(original, 0, digest);
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, _ecdsaData());
         model.nativeSender(rotate);
-        _assertNative(sender, leanSphincsProof, current.key);
+        _assertNative(sender, _pqData(current));
+        assertEq(vm.load(address(PACE_KEYSTORE), _rowSlot(sender, _ecdsaData())), bytes32(0));
 
         _proveEcdsa(aliceKey, 0, _begin(sender));
         vm.expectPartialRevert(FrameModel.Invalid.selector);
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, _ecdsaData());
 
         // The protocol set-delegate operation switches the very next frame to the wallet.
         // Use Prague dispatch because Forge cannot execute the ECDSA-disabled delegation prefix.
         digest = _begin(sender);
         _proveLeanSphincs(original, 0, digest);
         _proveEcdsa(aliceKey, 0, digest);
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
-        model.nativeSender(abi.encodePacked(hex"00", address(frameCode)));
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, _pqData(current));
+        model.nativeSender(abi.encodePacked(bytes4(keccak256("setDelegate(address)")), address(frameCode)));
         vm.etch(sender, abi.encodePacked(hex"ef0100", model.pendingDelegate(sender)));
         // Even a proved key cannot displace the current native key during initialization.
         vm.prank(sender);
@@ -214,11 +252,9 @@ contract FrameBootloaderTest is FrameSetup {
         LeanAccountBase(payable(sender)).initialize(initial);
         vm.record();
         assertTrue(_senderFrame(sender, 0, abi.encodeCall(LeanAccountBase.initialize, (current))));
-        (, bytes32[] memory writes) = vm.accesses(sender);
-        for (uint256 i; i < writes.length; ++i) {
-            assertTrue(writes[i] < KEY_SLOT || uint256(writes[i]) > uint256(KEY_SLOT) + 2, "handoff rewrote the key");
-        }
-        _assertKey(sender, leanSphincsProof, current.key);
+        (, bytes32[] memory writes) = vm.accesses(address(PACE_KEYSTORE));
+        assertEq(writes.length, 0, "handoff rewrote the key");
+        _assertKey(sender, _pqData(current));
         _assertSigner(Core(sender), current);
         assertEq(Core(sender).updateNonce(), 0);
 
@@ -229,7 +265,7 @@ contract FrameBootloaderTest is FrameSetup {
         _proveLeanSphincs(replacement, 0, digest);
         _verify(sender, APPROVE_EXECUTION_AND_PAYMENT);
         assertTrue(_senderFrame(sender, 0, abi.encodeCall(LeanAccountBase.setSigner, (next))));
-        _assertKey(sender, leanSphincsProof, next.key);
+        _assertKey(sender, _pqData(next));
         _assertSigner(Core(sender), next);
         assertEq(Core(sender).updateNonce(), 1);
         vm.deal(sender, 1 ether);
@@ -298,14 +334,15 @@ contract FrameBootloaderTest is FrameSetup {
         _modelInstructions();
         _prepareRoute(sender, verifier, key, abi.encodeCall(factory.createNative, (initial, 3)));
         assertEq(factory.createNative(initial, 3), sender);
-        _assertNative(sender, verifier, key);
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
+        bytes memory data = abi.encodePacked(initial.verifier, verifier, uint8(key.length), uint8(32), key);
+        _assertNative(sender, data);
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, data);
 
         assertTrue(vm.revertToState(beforeDeployment));
         _modelInstructions();
         _prepareRoute(sender, verifier, key, abi.encodeCall(factory.createProxy, (initial, 3)));
         assertEq(factory.createProxy(initial, 3), sender);
-        _assertKey(sender, verifier, key);
+        _assertKey(sender, data);
         _assertSigner(Core(sender), initial);
         _verify(sender, APPROVE_EXECUTION_AND_PAYMENT);
 
@@ -316,33 +353,40 @@ contract FrameBootloaderTest is FrameSetup {
             verifier == SECP256K1_VERIFIER ? _pack(_ecdsa(aliceKey, entryPoint.getUserOpHash(op))) : _pack(hex"01");
         _handle(op);
         assertEq(recipient.balance, 1);
-        _assertKey(sender, verifier, key);
+        _assertKey(sender, data);
         _assertSigner(Core(sender), initial);
     }
 
-    function test_nativeProofLengthIsNotStoredAndShorterRotationLeavesThirdWordAlone() public {
+    function test_nativeRequiresTheExactRegisteredEntryEvenIfVerifierSupportsBothWidths() public {
         _modelInstructions();
         address verifier = address(new AcceptsEverything());
         bytes memory key = abi.encode(keccak256("a"), keccak256("b"));
         Core.Signer memory initial = _signer(new ThirdScheme(verifier), key);
         address sender = factory.getAddress(initial, 3);
         _begin(sender);
-        // The adapter prefers 32 bytes but the verifier accepts either proof width.
         model.proofFrame40(verifier, key, 0, 0, "");
         _nativeFrame(initial, 3);
+        vm.expectRevert(Bootloader.MissingNativeClaim.selector);
         factory.createNative(initial, 3);
-        bytes32 last = vm.load(sender, bytes32(uint256(KEY_SLOT) + 2));
-        assertNotEq(last, bytes32(0));
+        _assertNoDeployment(sender);
 
-        // The next VERIFY can use the 32-byte prefix instead.
-        _proveEcdsa(aliceKey, 0, _begin(sender));
+        _begin(sender);
         model.proofFrame(verifier, key, 0, "");
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
-        model.nativeSender(abi.encodePacked(hex"01", SECP256K1_VERIFIER, abi.encode(alice)));
-        _assertNative(sender, SECP256K1_VERIFIER, abi.encode(alice));
-        assertEq(vm.load(sender, bytes32(uint256(KEY_SLOT) + 2)), last);
-        _proveEcdsa(aliceKey, 0, _begin(sender));
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
+        _nativeFrame(initial, 3);
+        factory.createNative(initial, 3);
+        bytes memory data = abi.encodePacked(initial.verifier, verifier, hex"4020", key);
+        _assertNative(sender, data);
+
+        _begin(sender);
+        model.proofFrame40(verifier, key, 0, 0, "");
+        // Right row but wrong proof width.
+        vm.expectPartialRevert(FrameModel.Invalid.selector);
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, data);
+        // Right proof width but wrong row ID.
+        bytes memory other = abi.encodePacked(initial.verifier, verifier, hex"4028", key);
+        vm.expectPartialRevert(FrameModel.Invalid.selector);
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, other);
+        assertFalse(model.senderApproved());
     }
 
     function test_anotherSenderOrAnApplicationClaimCannotAuthorizeNativeCreation() public {
@@ -374,7 +418,7 @@ contract FrameBootloaderTest is FrameSetup {
         model.setRefuseDelegation(false);
         vm.prank(FRAME_ENTRY_POINT);
         assertEq(factory.createNative(initial, 0), sender);
-        _assertNative(sender, leanSphincsProof, initial.key);
+        _assertNative(sender, _pqData(initial));
     }
 
     function test_nativeAdapterCannotSubstituteAnotherProvedKey() public {
@@ -395,36 +439,60 @@ contract FrameBootloaderTest is FrameSetup {
         _assertNoDeployment(sender);
     }
 
-    function test_nativeVerifyNeedsEmptyDataAndTheCurrentTransactionProof() public {
+    function test_nativeVerifyNeedsTheExactKeyDataAndTheCurrentTransactionProof() public {
         _modelInstructions();
         (Core.Signer memory initial, address sender) = _prepareNative(factory, 0);
         vm.prank(FRAME_ENTRY_POINT);
         factory.createNative(initial, 0);
-        vm.expectPartialRevert(FrameModel.Invalid.selector);
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, hex"4334241b");
-        vm.expectPartialRevert(FrameModel.ApproveReverts.selector);
-        model.verifyNative(sender, 0, "");
-        _begin(sender);
+        bytes memory data = _pqData(initial);
         vm.expectPartialRevert(FrameModel.Invalid.selector);
         model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
+        vm.expectPartialRevert(FrameModel.Invalid.selector);
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, bytes.concat(data, hex"00"));
+        bytes memory other = abi.encodePacked(ecdsaVerifier, leanSphincsProof, hex"2828", initial.key);
+        vm.expectPartialRevert(FrameModel.Invalid.selector);
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, other);
+        vm.expectPartialRevert(FrameModel.ApproveReverts.selector);
+        model.verifyNative(sender, 0, data);
+        _begin(sender);
+        vm.expectPartialRevert(FrameModel.Invalid.selector);
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, data);
         assertFalse(model.senderApproved());
     }
 
-    function test_nativeVerifyReadsTheCurrentKeySlot() public {
+    function test_nativeVerifyRequiresOneFullKeyWithoutCallingTheKeystoreOrAdapter() public {
         _modelInstructions();
         (Core.Signer memory initial, address sender) = _prepareNative(factory, 0);
         vm.prank(FRAME_ENTRY_POINT);
         factory.createNative(initial, 0);
-
-        // A valid proof for the originally installed key cannot authorize a different storage value.
-        bytes32 first = vm.load(sender, KEY_SLOT);
-        vm.store(sender, KEY_SLOT, first ^ bytes32(uint256(1)));
+        bytes memory data = _pqData(initial);
+        address store = address(PACE_KEYSTORE);
+        bytes32 slot = _rowSlot(sender, data);
+        bytes32 row = vm.load(store, slot);
+        vm.store(store, slot, row | bytes32(uint256(1) << 160));
         vm.expectPartialRevert(FrameModel.Invalid.selector);
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, data);
+        vm.store(store, slot, row);
+        vm.store(store, _countSlot(sender), bytes32(uint256(2)));
+        vm.expectPartialRevert(FrameModel.Invalid.selector);
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, data);
         assertFalse(model.senderApproved());
-        vm.store(sender, KEY_SLOT, first);
-        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, "");
+
+        vm.store(store, _countSlot(sender), bytes32(uint256(1)));
+        vm.etch(store, "");
+        vm.etch(address(initial.verifier), "");
+        model.verifyNative(sender, APPROVE_EXECUTION_AND_PAYMENT, data);
         assertTrue(model.senderApproved());
+    }
+
+    function test_unassignedNativeDelegateRevertsBeforeRegistration() public {
+        UniversalAccountFactory unassigned = new UnassignedFactory(implementation, frameHelper, model);
+        _modelInstructions();
+        (Core.Signer memory initial, address sender) = _prepareNative(unassigned, 0);
+        vm.prank(FRAME_ENTRY_POINT);
+        vm.expectRevert(Bootloader.NativeUnavailable.selector);
+        unassigned.createNative(initial, 0);
+        _assertNoDeployment(sender);
     }
 
     function test_missingIndicatorRevertsEvenWhenHelperReportsSuccess() public {

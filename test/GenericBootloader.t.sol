@@ -5,10 +5,10 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 import {ERC7913P256Verifier} from "@openzeppelin/contracts/utils/cryptography/verifiers/ERC7913P256Verifier.sol";
 import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
 import {Bootloader} from "../src/Bootloader.sol";
-import {IPortableAccountCore as Core, SIGNER_STORAGE} from "../src/interfaces/IPortableAccountCore.sol";
+import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {IPortableImplementation} from "../src/interfaces/IPortableImplementation.sol";
 import {IVerifier} from "../src/interfaces/IVerifier.sol";
-import {KEY_SLOT} from "../src/libraries/AccountKey.sol";
+import {KEY_SLOT, PACE_ID} from "../src/libraries/AccountKey.sol";
 import {PortableAccountCore} from "../src/PortableAccountCore.sol";
 import {EcdsaVerifier} from "../src/verifiers/EcdsaVerifier.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
@@ -19,7 +19,7 @@ contract SetupWallet is PortableAccountCore, IPortableImplementation {
     uint256 public setting;
 
     function checkSigner(Signer calldata) external pure returns (bytes32) {
-        return SIGNER_STORAGE;
+        return PACE_ID;
     }
 
     function setup(uint256 value) external onlySelf {

@@ -63,7 +63,7 @@ contract DelegationTest is FrameSetup {
         LeanSphincsSigner.Key memory key = _key("alice");
         IPortableAccountCore.Signer memory signer = _signerOf(key);
         _delegate(address(implementation));
-        assertEq(address(account.signer().verifier), address(0));
+        _assertInactive(account);
 
         vm.expectEmit(alice);
         emit IPortableAccountCore.SignerAdded(leanSphincsVerifier, _publicKey(key));
@@ -87,7 +87,7 @@ contract DelegationTest is FrameSetup {
             vm.expectRevert(LeanAccount.NotInitializer.selector);
             account.initialize4337(signer);
         }
-        assertEq(address(account.signer().verifier), address(0));
+        _assertInactive(account);
 
         _initialize(_key("alice"));
         vm.prank(alice, alice);
@@ -104,7 +104,7 @@ contract DelegationTest is FrameSetup {
         vm.prank(address(factory));
         vm.expectRevert(LeanAccount.NotInitializer.selector);
         proxy.initialize4337(signer);
-        assertEq(address(proxy.signer().verifier), address(0));
+        _assertInactive(proxy);
 
         bytes memory init = abi.encodeCall(LeanAccount.initialize4337, (signer));
         proxy = LeanAccount(payable(address(new ERC1967Proxy(address(implementation), init))));
@@ -261,7 +261,7 @@ contract DelegationTest is FrameSetup {
             vm.expectRevert(IPortableAccountCore.NotSelf.selector);
             account.initialize(signer);
         }
-        assertEq(address(account.signer().verifier), address(0));
+        _assertInactive(account);
     }
 
     /// A key that has not signed the transaction is not made a signer: the account would be lost with it.
@@ -284,7 +284,7 @@ contract DelegationTest is FrameSetup {
         vm.expectRevert(_missing(leanSphincsProof, keccak256(publicKey)));
         account.initialize(signer);
 
-        assertEq(address(account.signer().verifier), address(0));
+        _assertInactive(account);
     }
 
     function test_frameInitializationRefusesInvalidSigner() public {
@@ -313,7 +313,7 @@ contract DelegationTest is FrameSetup {
         vm.expectRevert(abi.encodeWithSelector(IPortableAccountCore.InvalidKey.selector, third, signer.key));
         account.initialize(signer);
 
-        assertEq(address(account.signer().verifier), address(0));
+        _assertInactive(account);
     }
 
     function test_theAccountReceives() public {

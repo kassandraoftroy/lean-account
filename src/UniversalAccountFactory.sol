@@ -3,7 +3,7 @@ pragma solidity ^0.8.28;
 
 import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {Bootloader, DEFAULT_ACCOUNT} from "./Bootloader.sol";
+import {Bootloader} from "./Bootloader.sol";
 import {LeanAccount} from "./LeanAccount.sol";
 import {IPortableAccountCore as Core} from "./interfaces/IPortableAccountCore.sol";
 import {IUniversalAccountFactory} from "./interfaces/IUniversalAccountFactory.sol";
@@ -44,6 +44,11 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         return false;
     }
 
+    /// @dev EIPs#12993 leaves this address unassigned. Only the test model supplies it.
+    function nativeDelegate() public view virtual returns (address) {
+        return address(0);
+    }
+
     /// @dev A signed deployment frame or a UserOperation selects the same initial LeanAccount.
     function createProxy(Core.Signer calldata initial, uint256 deploymentNonce) external returns (address account) {
         if (isFrameTransaction()) {
@@ -63,7 +68,7 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
         account = _deploy(initial, deploymentNonce);
         // EIP-7851 deposits the indicator at creation, before CREATE2 returns.
         require(
-            _depositedCodeHash(account) == keccak256(abi.encodePacked(hex"ef0101", DEFAULT_ACCOUNT)), WrongDelegation()
+            _depositedCodeHash(account) == keccak256(abi.encodePacked(hex"ef0101", nativeDelegate())), WrongDelegation()
         );
     }
 
