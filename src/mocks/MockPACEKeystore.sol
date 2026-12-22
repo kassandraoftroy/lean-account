@@ -3,12 +3,10 @@ pragma solidity ^0.8.28;
 
 import {IPACEKeystore, IKeyUpdateGuard, DEFAULT_PQ_ACCOUNT_DELEGATE} from "../interfaces/IPACEKeystore.sol";
 
-/// @notice Single full key per account. Models the two native storage reads in ethereum/EIPs#12993.
-/// @dev No admin or recovery. The caller owns its row. The protocol reads slots 0 and 2 directly.
+/// @notice Single full key per account. Only the account itself can replace its row.
 contract MockPACEKeystore is IPACEKeystore {
-    mapping(address account => uint256) public rowCount;
     mapping(address account => bytes32) private activeId;
-    mapping(bytes32 id => mapping(address account => bytes32)) private rows;
+    mapping(bytes32 id => mapping(address account => address authenticator)) private rows;
 
     error UnauthorizedWrite();
     error InvalidRow();
@@ -32,17 +30,18 @@ contract MockPACEKeystore is IPACEKeystore {
         if (previous != 0) {
             delete rows[previous][msg.sender];
             emit SignerRemoved(msg.sender, previous);
-        } else {
-            rowCount[msg.sender] = 1;
         }
         activeId[msg.sender] = next.id;
-        // The high 12 bytes are zero config. The low 20 bytes hold the authenticator.
-        rows[next.id][msg.sender] = bytes32(uint256(uint160(next.authenticator)));
+        rows[next.id][msg.sender] = next.authenticator;
         emit SignerAdded(msg.sender, next.id, next.authenticator);
     }
 
-    function isRegistered(address account, bytes32 id, address authenticator) external view returns (bool) {
-        return authenticator != address(0) && rowCount[account] == 1
-            && rows[id][account] == bytes32(uint256(uint160(authenticator)));
+    /// @dev A single slot read for VERIFY. Zero authenticator means the row is absent.
+    function signer(address account, bytes32 id) external view returns (bytes12 config, address authenticator) {
+        return (bytes12(0), rows[id][account]);
+    }
+
+    function rowCount(address account) external view returns (uint256) {
+        return activeId[account] == 0 ? 0 : 1;
     }
 }

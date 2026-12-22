@@ -140,7 +140,7 @@ abstract contract LeanAccountBase is PortableAccountCore, IPortableImplementatio
         return FrameClaims.lookup(verifier, key);
     }
 
-    /// @dev Option 2 commits to the exact proof verifier, key and message width.
+    /// @dev The keystore ID commits to the exact proof verifier, key and message width.
     function _requireCurrentClaim(bytes32 digest) private view {
         Claim memory claim = _activeClaim();
         require(claim.verifier != address(0), NoSigner());

@@ -151,11 +151,17 @@ abstract contract Setup is Test {
         return IPortableAccountCore.Signer({verifier: verifier, key: key});
     }
 
+    function _assertRow(address account, bytes32 id, address expected) internal view {
+        (bytes12 config, address authenticator) = PACE_KEYSTORE.signer(account, id);
+        assertEq(config, bytes12(0), "row config");
+        assertEq(authenticator, expected, "row authenticator");
+    }
+
     function _assertSigner(IPortableAccountCore account, IPortableAccountCore.Signer memory expected) internal view {
         Claim memory claim = FrameClaims.resolve(expected);
         bytes32 id =
             keccak256(abi.encodePacked(claim.verifier, uint8(claim.key.length), claim.messageLength, claim.key));
-        assertTrue(PACE_KEYSTORE.isRegistered(address(account), id, address(expected.verifier)), "active signer");
+        _assertRow(address(account), id, address(expected.verifier));
         uint256 metadata = uint256(vm.load(address(account), PACE_STORAGE));
         assertEq(address(uint160(metadata)), address(expected.verifier), "wallet adapter");
         assertEq(uint8(metadata >> 160), expected.key.length, "wallet key length");

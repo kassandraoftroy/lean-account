@@ -84,7 +84,7 @@ contract AccountKeyTest is FrameSetup {
         _assertSigner(account, initial);
         _assertCompact(sender, verifier, longKey);
         bytes32 oldId = keccak256(abi.encodePacked(verifier, hex"4020", longKey));
-        assertTrue(PACE_KEYSTORE.isRegistered(sender, oldId, address(initial.verifier)));
+        _assertRow(sender, oldId, address(initial.verifier));
         bytes32 third = bytes32(uint256(KEY_SLOT) + 2);
         bytes32 previous = vm.load(sender, third);
         assertNotEq(previous, bytes32(0));
@@ -95,7 +95,7 @@ contract AccountKeyTest is FrameSetup {
         _proveLeanSphincs(key, 0, digest);
         _verify(sender, APPROVE_EXECUTION_AND_PAYMENT);
         assertTrue(_senderFrame(sender, 0, abi.encodeCall(LeanAccountBase.setSigner, (next))));
-        assertFalse(PACE_KEYSTORE.isRegistered(sender, oldId, address(initial.verifier)));
+        _assertRow(sender, oldId, address(0));
         assertEq(PACE_KEYSTORE.rowCount(sender), 1);
         assertEq(vm.load(sender, third), previous);
         vm.record();
@@ -175,8 +175,8 @@ contract AccountKeyTest is FrameSetup {
         PACE_KEYSTORE.setSigners(rows);
         vm.prank(alice);
         PACE_KEYSTORE.setSigners(rows);
-        assertTrue(PACE_KEYSTORE.isRegistered(alice, rows[0].id, address(ecdsaVerifier)));
-        assertFalse(PACE_KEYSTORE.isRegistered(address(account), rows[0].id, address(ecdsaVerifier)));
+        _assertRow(alice, rows[0].id, address(ecdsaVerifier));
+        _assertRow(address(account), rows[0].id, address(0));
         _assertSigner(account, initial);
     }
 
@@ -192,6 +192,12 @@ contract AccountKeyTest is FrameSetup {
         vm.expectRevert(Core.SignerChanged.selector);
         account.initialize4337(other);
         Core.Signer memory initial = _signer(ecdsaVerifier, aliceBytes);
+        // A single-key wallet cannot safely adopt just one of several independent authorities.
+        vm.mockCall(address(PACE_KEYSTORE), abi.encodeCall(IPACEKeystore.rowCount, (alice)), abi.encode(uint256(2)));
+        vm.prank(alice);
+        vm.expectRevert(Core.SignerChanged.selector);
+        account.initialize4337(initial);
+        vm.clearMockedCalls();
         vm.prank(alice);
         account.initialize4337(initial);
         _assertSigner(account, initial);
@@ -201,9 +207,12 @@ contract AccountKeyTest is FrameSetup {
     function test_aStaleCacheCannotAuthorizeFramesOrUserOperations() public {
         LeanAccount account = _createAs(_signer(ecdsaVerifier, aliceBytes), address(frameCode));
         address sender = address(account);
-        bytes32 row = keccak256(abi.encode(sender, keccak256(abi.encode(_rows()[0].id, uint256(2)))));
         // Even a config-only change must invalidate the cache.
-        vm.store(address(PACE_KEYSTORE), row, bytes32(uint256(1) << 160 | uint160(address(ecdsaVerifier))));
+        vm.mockCall(
+            address(PACE_KEYSTORE),
+            abi.encodeCall(IPACEKeystore.signer, (sender, _rows()[0].id)),
+            abi.encode(bytes12(uint96(1)), address(ecdsaVerifier))
+        );
         _proveEcdsa(aliceKey, 0, _begin(sender));
         _verifyReverts(sender, APPROVE_EXECUTION_AND_PAYMENT, Core.SignerChanged.selector);
         bytes32 digest = keccak256("op");

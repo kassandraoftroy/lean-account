@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {CommonBase} from "forge-std/Base.sol";
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {LeanAccount} from "../../src/LeanAccount.sol";
 import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
-import {IPACEKeystore, DEFAULT_PQ_ACCOUNT_DELEGATE} from "../../src/interfaces/IPACEKeystore.sol";
-import {PACE_KEYSTORE} from "../../src/libraries/AccountKey.sol";
 
 /// @notice Model the EIP-8141 and EIP-7851 instructions used by the accounts. The model
 ///         runs PROOF verifiers, answers frame queries, records approvals and tracks pending delegations.
 /// @dev    Tests supply the first 32 bytes of the signing hash and previous frame status. The model omits
 ///         transaction encoding, gas accounting, fee settlement and the proof execution environment.
-contract FrameModel is CommonBase {
+contract FrameModel {
     uint256 constant APPROVE_PAYMENT = 1;
     uint256 constant APPROVE_EXECUTION = 2;
 
@@ -122,6 +119,8 @@ contract FrameModel is CommonBase {
         uint256 index = uint256(bytes32(input[33:65]));
         // FRAMEDATALOAD at byte zero in the current DEFAULT deployment frame.
         if (op == 6 && index == currentIndex && index + 1 == verifyIndex && param == 0) return deployWord;
+        // DefaultAccount queries FRAME_MODE before interpreting raw VERIFY calldata.
+        if (op == 2 && index == verifyIndex && param == 2) return bytes32(uint256(1));
         if (op == 2 && index == verifyIndex && param == 6) return bytes32(allowedScope);
         if (op == 2 && index + 1 == currentIndex) {
             if (param == 0) return bytes32(uint256(uint160(previousTarget)));
@@ -151,63 +150,6 @@ contract FrameModel is CommonBase {
         pendingDelegate[msg.sender] = delegate;
     }
 
-    /// EIPs#12993, restricted to one entry: authenticator || verifier || k || m || key.
-    function _parseKey(bytes calldata data) private pure returns (IPACEKeystore.Signer memory row) {
-        require(data.length >= 42, Invalid("truncated key data"));
-        address authenticator = address(bytes20(data[:20]));
-        uint256 k = uint8(data[40]);
-        uint256 m = uint8(data[41]);
-        require(authenticator != address(0) && k >= 32 && k <= 64 && data.length == 42 + k, Invalid("bad key data"));
-        require((m == 32 || m == 40) && keccak256(data[42:]) != keccak256(new bytes(k)), Invalid("bad claim"));
-        return IPACEKeystore.Signer(keccak256(data[20:]), bytes12(0), authenticator);
-    }
-
-    /// The protocol reads two slots directly. Neither the keystore nor the authenticator runs.
-    function _requireKey(address account, bytes calldata data) private view {
-        IPACEKeystore.Signer memory row = _parseKey(data);
-        bytes32 count = keccak256(abi.encode(account, uint256(0)));
-        bytes32 slot = keccak256(abi.encode(account, keccak256(abi.encode(row.id, uint256(2)))));
-        require(vm.load(address(PACE_KEYSTORE), count) == bytes32(uint256(1)), Invalid("expected one key"));
-        // Compare the entire word to enforce config == 0 as well as the expected authenticator.
-        require(
-            vm.load(address(PACE_KEYSTORE), slot) == bytes32(uint256(uint160(row.authenticator))), Invalid("wrong row")
-        );
-        address verifier = address(bytes20(data[20:40]));
-        bytes memory claim = bytes.concat(data[40:], new bytes(uint8(data[41])));
-        require(claims[keccak256(abi.encode(transaction, verifier, claim))], Invalid("missing account claim"));
-    }
-
-    /// Native VERIFY supplies key_data, including the exact message width committed to by the row.
-    function verifyNative(address account, uint256 flags, bytes calldata data) external {
-        verifyFrame(flags);
-        require(pendingDelegate[account] == DEFAULT_PQ_ACCOUNT_DELEGATE, Invalid("bad native VERIFY"));
-        _requireKey(account, data);
-        _approve(account, allowedScope);
-    }
-
-    /// Model the default PQ account's packed SENDER operations targeting itself.
-    function nativeSender(bytes calldata data) external {
-        require(
-            senderApproved && payer != address(0) && pendingDelegate[sender] == DEFAULT_PQ_ACCOUNT_DELEGATE,
-            Invalid("not an approved native sender")
-        );
-        require(data.length >= 4, Invalid("missing selector"));
-        if (bytes4(data[:4]) == bytes4(keccak256("setDelegate(address)"))) {
-            require(data.length == 24, Invalid("bad setDelegate length"));
-            address delegate = address(bytes20(data[4:]));
-            require(delegate != address(0), Invalid("invalid delegate"));
-            pendingDelegate[sender] = delegate;
-            return;
-        }
-        require(bytes4(data[:4]) == bytes4(keccak256("register(bytes)")), Invalid("bad register selector"));
-        IPACEKeystore.Signer[] memory rows = new IPACEKeystore.Signer[](1);
-        rows[0] = _parseKey(data[4:]);
-        vm.prank(sender);
-        PACE_KEYSTORE.setSigners(rows);
-        // Missing proof reverts the entire registration, including the write.
-        _requireKey(sender, data[4:]);
-    }
-
     /// For the tests: SETSELFDELEGATE halts whatever the address.
     bool public refuseDelegation;
 
@@ -217,10 +159,7 @@ contract FrameModel is CommonBase {
 
     /// APPROVE, by the account that runs the frame (the caller: the frame's target).
     function approve(uint256 scope) external {
-        _approve(msg.sender, scope);
-    }
-
-    function _approve(address target, uint256 scope) private {
+        address target = msg.sender;
         require(scope != 0 && scope & ~allowedScope == 0, ApproveReverts("the frame's flags do not allow this scope"));
         if (scope & APPROVE_EXECUTION != 0) {
             require(!senderApproved, ApproveReverts("the sender has approved already"));

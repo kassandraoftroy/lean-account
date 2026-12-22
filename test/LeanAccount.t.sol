@@ -616,15 +616,10 @@ contract LeanAccountTest is Setup {
         assertEq(writes.length, 0, "writes");
         (reads, writes) = vm.accesses(address(PACE_KEYSTORE));
         bytes32 id = keccak256(abi.encodePacked(leanSphincsProof, hex"2828", _publicKey(key)));
-        bytes32 count = keccak256(abi.encode(address(account), uint256(0)));
-        bytes32 row = keccak256(abi.encode(address(account), keccak256(abi.encode(id, uint256(2)))));
-        mask = 0;
-        for (uint256 i; i < reads.length; ++i) {
-            if (reads[i] == count) mask |= 1;
-            else if (reads[i] == row) mask |= 2;
-            else fail("unexpected keystore slot");
-        }
-        assertEq(mask, 3, "expected sender count and active row");
+        // MockPACEKeystore.rows[id][account] is the only external slot used for validation.
+        bytes32 row = keccak256(abi.encode(address(account), keccak256(abi.encode(id, uint256(1)))));
+        assertEq(reads.length, 1, "expected a single keystore read");
+        assertEq(reads[0], row, "expected sender's active row");
         assertEq(writes.length, 0, "keystore writes");
         address[5] memory others = [
             address(implementation),

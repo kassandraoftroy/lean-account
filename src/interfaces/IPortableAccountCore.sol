@@ -4,7 +4,7 @@ pragma solidity ^0.8.28;
 import {IVerifier} from "./IVerifier.sol";
 
 /// @notice Programmable wallets share one signer across transports and implementation changes.
-/// @dev The Option 2 default account shares only the external PACE row.
+/// @dev The default account system contract shares only the external PACE row.
 interface IPortableAccountCore {
     struct Signer {
         IVerifier verifier;

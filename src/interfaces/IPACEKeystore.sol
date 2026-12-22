@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-// Test-only assignment for the unassigned native target of ethereum/EIPs#12993.
+// Test-only assignment for the system contract in ethereum/EIPs#12993.
 address constant DEFAULT_PQ_ACCOUNT_DELEGATE = address(uint160(uint256(keccak256("Mock.DefaultPQAccount"))));
 
-/// @notice Single-row subset of the proposed PACE keystore. The read helpers are local to this sketch.
+/// @notice Single-row subset of the proposed PACE keystore. Inline authenticate is out of scope.
 interface IPACEKeystore {
     struct Signer {
         bytes32 id;
@@ -13,8 +13,10 @@ interface IPACEKeystore {
     }
 
     function setSigners(Signer[] calldata signers) external;
+    function signer(address account, bytes32 id) external view returns (bytes12 config, address authenticator);
+
+    /// @dev Local helper for wallets adopting an existing account.
     function rowCount(address account) external view returns (uint256);
-    function isRegistered(address account, bytes32 id, address authenticator) external view returns (bool);
 }
 
 /// @dev Mock-only guard so a wallet's arbitrary calls cannot bypass its rotation policy.

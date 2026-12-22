@@ -7,12 +7,12 @@ import {IPortableAccountCore as Core} from "../interfaces/IPortableAccountCore.s
 import {Claim} from "./FrameClaims.sol";
 
 // Zero-salt CREATE2 deployment of the mock. The proposed protocol address is unassigned.
-IPACEKeystore constant PACE_KEYSTORE = IPACEKeystore(0x60f0Fa5e97b9B3c1582871B2706137d5dd82FCde);
+IPACEKeystore constant PACE_KEYSTORE = IPACEKeystore(0x09E7468050b31e88bf2D7BAD3FB7EE8F73790E8a);
 // ERC-7201 namespace leanaccount.storage.PACE. Bind wallet compatibility to this keystore.
 bytes32 constant PACE_STORAGE = 0x34b58a37f1994de7f8a3377f840f7d6b7e60e5ec6d5d311c7ab2d53fee4f3c00;
 bytes32 constant PACE_ID = keccak256(abi.encode(PACE_STORAGE, PACE_KEYSTORE));
 
-// Programmable wallets cache the preimage in the EIP-8141 layout. Option 2 has no local key.
+// Programmable wallets cache the preimage in the EIP-8141 layout. The system contract has no local key.
 bytes32 constant KEY_SLOT = 0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500;
 
 /// @dev Only a matching keystore row authorizes use of the cached public key.
@@ -27,15 +27,19 @@ library AccountKey {
     }
 
     function registered(address authenticator, Claim memory claim) internal view returns (bool) {
-        return PACE_KEYSTORE.isRegistered(address(this), id(claim), authenticator);
+        (bytes12 config, address active) = PACE_KEYSTORE.signer(address(this), id(claim));
+        return config == 0 && active != address(0) && active == authenticator;
     }
 
     /// @dev Register from the account itself. A delegated wallet must adopt an existing row unchanged.
     ///      Assume a sender-specific keystore exception for ERC-7562, including account creation.
     function register(address authenticator, Claim memory claim, bool first) internal {
-        if (first && address(this).code.length != 0 && PACE_KEYSTORE.rowCount(address(this)) != 0) {
-            require(registered(authenticator, claim), Core.SignerChanged());
-            return;
+        if (first && address(this).code.length != 0) {
+            uint256 count = PACE_KEYSTORE.rowCount(address(this));
+            if (count != 0) {
+                require(count == 1 && registered(authenticator, claim), Core.SignerChanged());
+                return;
+            }
         }
         IPACEKeystore.Signer[] memory signers = new IPACEKeystore.Signer[](1);
         signers[0] = IPACEKeystore.Signer(id(claim), 0, authenticator);

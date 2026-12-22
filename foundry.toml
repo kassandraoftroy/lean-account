@@ -30,6 +30,8 @@ remappings = [
 
 [fmt]
 line_length = 120
+# Preserve upstream formatting for the pinned EIPs#12993 reference implementation.
+ignore = ["test/fixtures/DefaultAccount.sol"]
 
 # The immutables that are public keep the names of their getters (verifier(), pkSeed(), pkRoot()).
 [lint]

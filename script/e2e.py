@@ -42,7 +42,7 @@ FACTORY = os.environ.get("UNIVERSAL_ACCOUNT_FACTORY") or sys.exit("UNIVERSAL_ACC
 DEPLOYMENT_NONCE = os.environ.get("DEPLOYMENT_NONCE", "0")
 BUNDLER = os.environ.get("BUNDLER_URL")
 STATE_PROFILE = "pace-single-leanSPHINCS:160-v1"
-PACE_KEYSTORE = "0x60f0Fa5e97b9B3c1582871B2706137d5dd82FCde"
+PACE_KEYSTORE = "0x09E7468050b31e88bf2D7BAD3FB7EE8F73790E8a"
 # Deploy.s.sol checks the adapter address and code against DefaultVerifiers.sol.
 LEAN_SPHINCS = "0x33789A0B37FB60C342da5Fa99BcAdbD222746D0A"
 OP = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)"
@@ -121,11 +121,12 @@ class Account:
         if call(self.address, "implementation()(address)").lower() != self.implementation.lower():
             sys.exit("this address is already in use by a different account")
         for signer in (self.initial, self.next):
-            # Option 2 commits to the proof verifier, key and message lengths, and key.
+            # The row ID commits to the proof verifier, key and message lengths, and key.
             entry = (0x81a3).to_bytes(20, "big") + bytes((40, 40)) + signer.pk
             row_id = "0x" + sphincs.keccak256(entry).hex()
-            if call(PACE_KEYSTORE, "isRegistered(address,bytes32,address)(bool)",
-                    self.address, row_id, LEAN_SPHINCS) == "true":
+            config, authenticator = call(PACE_KEYSTORE, "signer(address,bytes32)(bytes12,address)",
+                                         self.address, row_id).split()
+            if int(config, 16) == 0 and authenticator.lower() == LEAN_SPHINCS.lower():
                 return signer
         sys.exit("the active signer does not match the saved keys")
 

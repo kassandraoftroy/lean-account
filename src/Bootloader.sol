@@ -52,7 +52,7 @@ contract Bootloader {
 
     function _installNative(address delegate, address helper, Core.Signer memory initial, Claim memory claim) private {
         require(delegate != address(0), NativeUnavailable());
-        // Option 2 reads only the external row. Its VERIFY frame supplies the public key data.
+        // The system contract looks up the row using the key data supplied in VERIFY.
         AccountKey.register(address(initial.verifier), claim, true);
         // Delegatecall keeps the storage/address context of this creation.
         (bool ok, bytes memory result) = helper.delegatecall(abi.encodePacked(uint8(5), uint256(uint160(delegate))));
