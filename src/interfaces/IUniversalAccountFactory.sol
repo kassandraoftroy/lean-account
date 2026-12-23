@@ -7,6 +7,8 @@ import {IPortableAccountCore} from "./IPortableAccountCore.sol";
 /// @dev The CREATE2 salt is keccak256(abi.encode(initial, deploymentNonce)), including at index zero.
 interface IUniversalAccountFactory {
     /// @notice Validate the initial list and predict the address without consuming the index.
+    /// @dev Rejects an explicit false from the optional verifier `isKey` extension. This does not establish that
+    ///      a selected wallet can use the signer records.
     function getAddress(IPortableAccountCore.Signer[] calldata initial, uint256 deploymentNonce)
         external
         view

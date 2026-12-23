@@ -6,6 +6,7 @@ import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
 import {LeanAccount} from "./LeanAccount.sol";
 import {IPortableAccountCore as Core} from "./interfaces/IPortableAccountCore.sol";
 import {IUniversalAccountFactory} from "./interfaces/IUniversalAccountFactory.sol";
+import {IVerifier} from "./interfaces/IVerifier.sol";
 
 /// @notice Creates portable accounts at the same address on chains with matching deployments.
 /// @dev Every proxy starts on LeanAccount. The ordered signers and wallet-selected index determine the salt.
@@ -24,7 +25,9 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
     }
 
     function getAddress(Core.Signer[] calldata initial, uint256 deploymentNonce) external view returns (address) {
-        return Create2.computeAddress(_salt(initial, deploymentNonce), PROXY_HASH);
+        bytes32 salt = _salt(initial, deploymentNonce);
+        _checkOptionalKeys(initial);
+        return Create2.computeAddress(salt, PROXY_HASH);
     }
 
     /// @notice DEFAULT deploy frame. Write only the ERC-1967 implementation slot before fee approval.
@@ -78,6 +81,23 @@ contract UniversalAccountFactory is IUniversalAccountFactory {
     {
         account = deploy(salt);
         LeanAccount(payable(account)).initializeProxy(initial, deploymentNonce);
+    }
+
+    /// @dev `isKey` is an optional extension. Reject only a successful, 32-byte zero response. Forward the
+    ///      caller-supplied gas so a fork repricing does not silently disable the probe. Missing methods, reverts
+    ///      and malformed responses are ignored so plain ERC-7913 verifiers remain supported.
+    function _checkOptionalKeys(Core.Signer[] calldata initial) private view {
+        for (uint256 i; i < initial.length; ++i) {
+            Core.Signer calldata signer = initial[i];
+            (bool ok, bytes memory answer) =
+                address(signer.verifier).staticcall(abi.encodeCall(IVerifier.isKey, (signer.key)));
+            if (!ok || answer.length != 32) continue;
+            uint256 value;
+            assembly ("memory-safe") {
+                value := mload(add(answer, 0x20))
+            }
+            require(value != 0, Core.InvalidKey(signer.verifier, signer.key));
+        }
     }
 
     function _salt(Core.Signer[] calldata initial, uint256 deploymentNonce) private view returns (bytes32) {
