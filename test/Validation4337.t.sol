@@ -126,6 +126,34 @@ contract Validation4337Test is Setup {
         assertEq(recipient.balance, 1 ether);
     }
 
+    function test_pqRotationRequiresBothProofsInOneUserOperation() public {
+        LeanSphincsSigner.Key memory current = _key("before");
+        LeanSphincsSigner.Key memory replacement = _key("after");
+        LeanAccount account = _aliceAccount(current);
+        IPortableAccount.Signer memory next = _leanSphincsSigner(replacement.pkSeed, replacement.pkRoot);
+        PackedUserOperation memory op = _op(address(account), "", "");
+        // Match the demo's validation update under the assumed larger mempool limits.
+        op.accountGasLimits = bytes32((uint256(900_000) << 128) | 30_000);
+        op.preVerificationGas = 750_000;
+
+        bytes memory update = bytes.concat(bytes20(0), abi.encode(next, bytes("")));
+        op.signature = _updateSignature(update, current.sign(_digest(op, update), 0));
+        _expectRejection(0, abi.encodeWithSelector(LeanAccount.InvalidProof.selector));
+        _handle(op);
+        assertEq(account.updateNonce(), 0);
+        _assertSigner(account, _leanSphincsSigner(current.pkSeed, current.pkRoot));
+
+        bytes memory proof = replacement.sign(account.setSignerHash(next), 0);
+        update = bytes.concat(bytes20(0), abi.encode(next, proof));
+        op.signature = _updateSignature(update, current.sign(_digest(op, update), 0));
+        assertGt(abi.encode(op).length, 8192);
+        emit log_named_uint("inline PQ rotation bytes", abi.encode(op).length);
+        _handle(op);
+        _assertSigner(account, next);
+        assertEq(account.updateNonce(), 1);
+        assertEq(entryPoint.getNonce(address(account), 0), 1);
+    }
+
     function test_rotationAndMigrationSurviveFailedPaymentAndOnlyNewKeyWorks() public {
         LeanSphincsSigner.Key memory original = _key("before");
         LeanAccount account = _aliceAccount(original);

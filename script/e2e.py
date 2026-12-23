@@ -2,10 +2,11 @@
 """Deploy and use a wallet through ERC-4337.
 
     1. one leanSPHINCS signature authorizes deployment and the first payment in one UserOperation
-    2. the current key authorizes rotation after the incoming key proves possession
+    2. the new key proves possession and the current key authorizes rotation in one UserOperation
     3. the account makes a payment with the new leanSPHINCS key
 
-The funder relays the new key's proof separately to keep the rotation UserOperation under 8 KiB.
+Rotation carries two leanSPHINCS signatures. Bundling it assumes higher ERC-7562 limits
+for operation size and verification gas than the current 8,192 bytes and 500,000 gas.
 By default a throwaway key sends a transaction to EntryPoint.handleOps, even when the funder's key has an
 EIP-7702 delegation. Set BUNDLER_URL to try a compatible private bundler first, with direct submission
 on rejection. The leanSPHINCS signatures use the upstream reference signer in
@@ -130,8 +131,12 @@ class Account:
     def operation(self, signer, call_data, max_fee, priority_fee, update=b"", deploy=False):
         """A signed user operation at the account's next nonce, as the tuple `cast` takes and as a bundler takes it."""
         nonce = int(call(self.entry_point, "getNonce(address,uint192)(uint256)", self.address, "0").split()[0])
-        verification_gas = 499_999 if deploy or update else 400_000
-        pre_verification_gas = 450_000
+        # A BL01 update has a 20-byte migration target followed by an optional rotation.
+        if len(update) > 20:
+            verification_gas, pre_verification_gas = 900_000, 750_000
+        else:
+            verification_gas = 499_999 if deploy or update else 400_000
+            pre_verification_gas = 450_000
         call_gas = 30_000 if call_data == "0x" else 150_000
         fields = dict(sender=self.address, nonce=hex(nonce), callData=call_data, callGasLimit=hex(call_gas),
                       verificationGasLimit=hex(verification_gas), preVerificationGas=hex(pre_verification_gas),
@@ -259,12 +264,10 @@ def main():
         if account.active_signer() is not account.initial:
             sys.exit("unexpected signer after first payment")
 
-        # Anyone can relay this proof. Only the current key can authorize rotation.
+        # The current key signs the update including the new key's proof.
         digest = call(account.address, "setSignerHash((address,bytes))(bytes32)", account.next.record)
         proof = account.next.sign(digest)
-        cast("send", account.address, "proveSigner4337((address,bytes),bytes)", account.next.record,
-             "0x" + proof.hex(), "--private-key", FUNDER_KEY, "--rpc-url", RPC)
-        rotate = cast("abi-encode", "rotate((address,bytes),bytes)", account.next.record, "0x")
+        rotate = cast("abi-encode", "rotate((address,bytes),bytes)", account.next.record, "0x" + proof.hex())
         # A zero migration target keeps the current implementation.
         send(account, account.initial, "2. rotate the leanSPHINCS key", "0x",
              update=bytes(20) + bytes.fromhex(rotate[2:]))

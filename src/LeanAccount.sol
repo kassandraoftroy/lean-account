@@ -29,7 +29,6 @@ contract LeanAccount is IPortableAccount, IAccount, ERC7821, IExecution4337, IER
         Signer signer;
         uint256 updateNonce;
         bytes32 keyId;
-        mapping(bytes32 digest => bytes32 id) stagedProofs;
     }
 
     using TransientSlot for *;
@@ -225,16 +224,7 @@ contract LeanAccount is IPortableAccount, IAccount, ERC7821, IExecution4337, IER
         if (missingAccountFunds != 0) LowLevelCall.callNoReturn(msg.sender, missingAccountFunds, "");
     }
 
-    /// @notice Anyone can relay the incoming key's proof so two PQ signatures do not
-    ///         have to fit in one UserOperation. This alone grants no authority.
-    function proveSigner4337(Signer calldata next, bytes calldata proof) external {
-        bytes32 id = _checkSigner(next);
-        bytes32 digest = setSignerHash(next);
-        require(SignerValidation.verify(next, id, digest, proof), InvalidProof());
-        _layout().stagedProofs[digest] = id;
-    }
-
-    /// @notice The current signer authorizes the operation. Use an empty proof after proveSigner4337.
+    /// @notice The current signer authorizes the UserOperation. The incoming signer proves possession inline.
     function setSigner4337(Signer calldata next, bytes calldata proof) external onlySelf {
         _setSigner4337(next, proof);
     }
@@ -251,12 +241,11 @@ contract LeanAccount is IPortableAccount, IAccount, ERC7821, IExecution4337, IER
         _migrate(target, initData);
     }
 
+    /// @dev PQ-to-PQ rotation carries both signatures in one UserOperation. Public submission
+    ///      assumes a larger ERC-7562 size limit and, for validation updates, enough verification gas.
     function _setSigner4337(Signer memory next, bytes memory proof) private {
         bytes32 id = _checkSigner(next);
-        bytes32 digest = setSignerHash(next);
-        if (proof.length == 0) require(_layout().stagedProofs[digest] == id, InvalidProof());
-        else require(SignerValidation.verify(next, id, digest, proof), InvalidProof());
-        delete _layout().stagedProofs[digest];
+        require(SignerValidation.verify(next, id, setSignerHash(next), proof), InvalidProof());
         _replaceSigner(next, id);
     }
 

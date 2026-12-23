@@ -75,37 +75,6 @@ contract UpdatesTest is Setup {
         assertEq(account.updateNonce(), 2);
     }
 
-    function test_stagingAPqProofGrantsNoAuthorityAndKeepsRotationUnderTheSizeLimit() public {
-        LeanSphincsSigner.Key memory current = _key("before");
-        LeanSphincsSigner.Key memory replacement = _key("after");
-        LeanAccount account = _aliceAccount(current);
-        IPortableAccount.Signer memory next = _leanSphincsSigner(replacement.pkSeed, replacement.pkRoot);
-        bytes32 digest = account.setSignerHash(next);
-        bytes memory wrong = current.sign(digest, 0);
-        vm.expectRevert(LeanAccount.InvalidProof.selector);
-        account.proveSigner4337(next, wrong);
-        account.proveSigner4337(next, replacement.sign(digest, 0));
-        assertEq(account.updateNonce(), 0);
-        _assertSigner(account, _leanSphincsSigner(current.pkSeed, current.pkRoot));
-        vm.expectRevert(LeanAccount.NotSelf.selector);
-        account.setSigner4337(next, "");
-
-        PackedUserOperation memory op = _op(address(account), "", "");
-        op.accountGasLimits = bytes32((uint256(499_999) << 128) | 30_000);
-        bytes memory update = bytes.concat(bytes20(0), abi.encode(next, bytes("")));
-        bytes32 hash =
-            account.validationUpdateHash(address(account), 0, account.signer(), entryPoint.getUserOpHash(op), update);
-        op.signature = _updateSignature(update, current.sign(hash, 0));
-        assertLe(abi.encode(op).length, 8192);
-        emit log_named_uint("staged PQ rotation bytes", abi.encode(op).length);
-        _handle(op);
-        _assertSigner(account, next);
-        assertEq(account.updateNonce(), 1);
-        vm.prank(address(account));
-        vm.expectRevert(LeanAccount.InvalidProof.selector);
-        account.setSigner4337(next, "");
-    }
-
     function test_nestedMigrationRollsBackRotationAndAllowsSignedRetry() public {
         LeanSphincsSigner.Key memory key = _key("current");
         LeanAccount account = _aliceAccount(key);

@@ -109,6 +109,13 @@ with a test paymaster and counter call measures 7,936 bytes. These are
 paymaster data and [bundler policy](https://eips.ethereum.org/EIPS/eip-7562) matter. Public inclusion is
 not guaranteed. An arbitrary ERC-6492 checker cannot call the restricted deployment method.
 
+> [!IMPORTANT]
+> **PQ-to-PQ rotation assumes higher ERC-4337 public mempool limits.** The [rotation example](test/Validation4337.t.sol)
+> carries both 6,772-byte leanSPHINCS signatures in one 14,304-byte UserOperation. This exceeds the
+> [ERC-7562](https://eips.ethereum.org/EIPS/eip-7562) limit of 8,192 bytes. The demo verifies both signatures
+> during validation and requests 900,000 verification gas, above the current 500,000 cap. Until these
+> limits change, use a compatible private bundler or submit the operation directly to `EntryPoint.handleOps`.
+
 ### Frames
 
 Use the sequence in [EIP-8141 Example 1b](https://eips.ethereum.org/EIPS/eip-8141#example-1b-simple-account-deployment).
@@ -137,10 +144,10 @@ the account, depositing proxy code and initializing storage.
 - **ERC-1271** accepts a raw inline proof over `messageHash(hash)`, or exactly `0x01` for a proof frame
   over that digest. The EIP-712 domain is `LeanAccount`, version `1`, with the chain ID and account address.
   The signed type is `AccountMessage(bytes32 hash)`. The current signer is checked on every call.
-- **Rotation through ERC-4337** uses an authorized self-call to `setSigner4337(next, proof)`. The incoming
-  signer proves possession over `setSignerHash(next)`. To avoid carrying two PQ signatures, anyone can
-  submit `proveSigner4337(next, proof)` first. The current signer still has to authorize the rotation with
-  an empty proof. The [staged example](test/Updates.t.sol) measures 7,520 bytes for the rotation UserOperation.
+- **Rotation through ERC-4337** requires both signatures in one UserOperation. The incoming signer signs
+  `setSignerHash(next)` to prove possession. The current signer then authorizes a self-call to
+  `setSigner4337(next, proof)` or a [validation update](#updates-that-must-survive-application-failure)
+  containing the same proof.
 - **Rotation through Frames** uses a `SENDER` self-call to `setSigner(next)` with transaction proofs for
   both the current and incoming keys. A successful rotation changes the signer for both transports.
 - **Migration** uses [IPortableAccount.migrate(implementation, initData)](src/interfaces/IPortableAccount.sol).
