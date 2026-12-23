@@ -608,6 +608,34 @@ after staging the proof, and make a PQ-only payment. The script submits directly
 and can try `BUNDLER_URL` first. It sends real transactions and stores test keys in `script/.e2e.json` or
 `E2E_STATE`. Use a disposable environment.
 
+## Keystore accounts
+
+A `KeystoreAccount` holds assets and delegates authority to a `LeanAccount` or
+`LeanAccountWith4337` keystore. In a self-funded Frames transaction, the keystore
+is `tx.sender` and its VERIFY frame approves execution and payment. A SENDER
+frame then calls the account's ERC-7821 `execute`. For a sponsored transaction,
+the keystore approves execution, the payer's VERIFY frame approves payment,
+and the SENDER frame follows. An ERC-4337 keystore can instead call the account
+from its own batch through the EntryPoint.
+
+Deploy `KeystoreAccountFactory` and use `create(keystore, index)` to deploy an
+account, or `getAddress(keystore, index)` to find it. Equal addresses across
+chains require the same factory address, implementation and keystore address.
+The account's ERC-1271 signature digest is
+`keystore.messageHash(account.messageHash(hash))`. Both inline proofs and
+native claims use this digest. Current keystore keys govern every linked account.
+Upgrades require a destination that reports the same keystore layout, as migration
+does on `LeanAccount`. An authorized upgrade gives the new implementation
+full control of the account. Validation reads only the keystore's storage when
+every verifier obeys the storage rules, as the bundled ECDSA and leanSPHINCS
+verifiers do.
+
+Accounts linked to one keystore share its one pending frame transaction.
+`tx.origin` is the keystore, and the link to its accounts is visible on chain.
+The stale first key set (M7) applies to the keystore address. Transaction fees
+and ERC-4337 prefund come from the keystore, its EntryPoint deposit, or a
+paymaster. ETH held only by a KeystoreAccount cannot pay the outer transaction.
+
 ## License
 
 [MIT](LICENSE). The upstream leanSPHINCS submodule and its generated proof-verifier code are available under
