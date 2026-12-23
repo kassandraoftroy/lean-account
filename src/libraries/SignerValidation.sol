@@ -1,39 +1,40 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {IERC7913SignatureVerifier} from "@openzeppelin/contracts/interfaces/IERC7913.sol";
-import {IPortableAccountCore} from "../interfaces/IPortableAccountCore.sol";
+import {IKeyId} from "../interfaces/IKeyId.sol";
+import {IPortableAccount} from "../interfaces/IPortableAccount.sol";
+import {IAuthenticator} from "../interfaces/IAuthenticator.sol";
 
 library SignerValidation {
-    /// @dev Each proof has a two-byte length, in signer order. Zero means success, one means failure.
-    function validate(IPortableAccountCore.Signer[] memory list, bytes calldata signatures, bytes32 hash)
-        internal
-        view
-        returns (uint256)
-    {
-        if (list.length == 0) return 1;
-        bool valid = true;
-        uint256 offset;
-        for (uint256 i; i < list.length; ++i) {
-            if (signatures.length < offset + 2) return 1;
-            uint256 end = offset + 2 + uint16(bytes2(signatures[offset:offset + 2]));
-            if (signatures.length < end) return 1;
-            // A mismatched proof must not hide the cost of later signers during gas estimation.
-            if (!verify(list[i], hash, signatures[offset + 2:end])) valid = false;
-            offset = end;
+    /// @dev Fail closed on reverts and malformed results. Copy at most a word, including
+    ///      on failure. No fixed gas budget is imposed on the authenticator.
+    function _word(IAuthenticator authenticator, bytes memory input) private view returns (bytes32 result) {
+        assembly ("memory-safe") {
+            let ok := staticcall(gas(), authenticator, add(input, 32), mload(input), 0, 32)
+            if and(ok, eq(returndatasize(), 32)) { result := mload(0) }
         }
-        return valid && offset == signatures.length ? 0 : 1;
     }
 
-    /// @dev Accept only the ABI-encoded ERC-7913 magic value. A revert or malformed response fails validation.
-    function verify(IPortableAccountCore.Signer memory signer, bytes32 hash, bytes memory proof)
+    function keyId(IPortableAccount.Signer memory signer) internal view returns (bytes32) {
+        if (signer.key.length == 0) return 0;
+        return _word(signer.authenticator, abi.encodeCall(IKeyId.keyId, (signer.key)));
+    }
+
+    function verify(IPortableAccount.Signer memory signer, bytes32 id, bytes32 hash, bytes memory proof)
         internal
         view
         returns (bool)
     {
-        (bool ok, bytes memory result) = address(signer.verifier)
-            .staticcall(abi.encodeCall(IERC7913SignatureVerifier.verify, (signer.key, hash, proof)));
-        return signer.key.length != 0 && ok && result.length == 32
-            && abi.decode(result, (bytes32)) == bytes32(IERC7913SignatureVerifier.verify.selector);
+        if (hash == 0 || id == 0 || signer.key.length == 0 || proof.length == 0) return false;
+        return _word(
+            signer.authenticator, abi.encodeCall(IAuthenticator.authenticate, (hash, bytes.concat(signer.key, proof)))
+        ) == id;
+    }
+
+    function authenticate(IPortableAccount.Signer memory signer, bytes32 hash) internal view returns (bytes32) {
+        bytes memory input = hash == 0
+            ? abi.encodeCall(IAuthenticator.authenticateTransaction, (signer.key))
+            : abi.encodeCall(IAuthenticator.authenticate, (hash, signer.key));
+        return _word(signer.authenticator, input);
     }
 }

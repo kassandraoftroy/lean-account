@@ -30,9 +30,10 @@
     iszero
     jumpi @Reject
 
-    ;; The high 20 bytes of the computed and supplied roots must match.
-    ;; Frames checks success alone. No return data on either path.
-#define %CheckRoot {
+    ;; Frames checks success alone. Adapt both upstream boolean exits
+    ;; (the digit-sum check and the root comparison) to halt or revert.
+#define %ReturnBool {
+    iszero
     jumpi @Reject
     stop
 }

@@ -2,11 +2,9 @@
 pragma solidity ^0.8.28;
 
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
-import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
 import {LeanAccount} from "../../src/LeanAccount.sol";
-import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
 
-/// @notice Model the EIP-8141 and EIP-7851 instructions used by the accounts. The model
+/// @notice Model the EIP-8141 and EIP-7851 instructions used by the account. The model
 ///         runs PROOF verifiers, answers frame queries, records approvals and tracks pending delegations.
 /// @dev    Tests supply the first 32 bytes of the signing hash and previous frame status. The model omits
 ///         transaction encoding, gas accounting, fee settlement and the proof execution environment.
@@ -38,6 +36,7 @@ contract FrameModel {
     function begin(address sender_, bytes32 sigHash_) external {
         transaction++;
         verifyIndex = 0;
+        currentIndex = 0;
         previousTarget = address(0);
         previousStatus = 0;
         (sender, sigHash) = (sender_, sigHash_);
@@ -98,6 +97,7 @@ contract FrameModel {
         uint8 op = uint8(input[0]);
         uint256 param = uint256(bytes32(input[1:33]));
         if (op == 1) {
+            if (param == 0x02) return bytes32(uint256(uint160(sender)));
             require(param == 0x0a, Invalid("unsupported TXPARAM"));
             return bytes32(currentIndex);
         }
@@ -132,7 +132,7 @@ contract FrameModel {
 
     function setSelfDelegate(address delegate) external {
         require(inTransaction, Invalid("SETSELFDELEGATE outside a transaction of the model"));
-        require(delegate != address(0) && !refuseDelegation, LeanAccountBase.FrameInstructionFailed());
+        require(delegate != address(0) && !refuseDelegation, LeanAccount.FrameInstructionFailed());
         pendingDelegate[msg.sender] = delegate;
     }
 
@@ -181,36 +181,13 @@ contract ModeledFrameHelper {
     }
 }
 
-/// @notice The account's real storage and validation logic with modeled Frames instructions.
+/// @notice LeanAccount with its instructions of EIP-8141 and EIP-7851 answered by a FrameModel. Everything
+///         else is the contract's own code.
 contract LeanAccountHarness is LeanAccount {
     FrameModel immutable MODEL;
 
-    constructor(Signer[] memory initialSigners, address frameHelper_, FrameModel model)
-        LeanAccount(initialSigners, frameHelper_)
-    {
-        MODEL = model;
-    }
-
-    function _instruction(bytes memory input) internal view override returns (bytes32) {
-        return MODEL.instruction(input);
-    }
-
-    function _approve(uint256 scope) internal override {
-        MODEL.approve(scope);
-    }
-
-    function _setSelfDelegate(address delegate) internal override {
-        MODEL.setSelfDelegate(delegate);
-    }
-}
-
-/// @notice LeanAccountWith4337 with its instructions of EIP-8141 and EIP-7851 answered by a FrameModel. Everything
-///         else is the contract's own code.
-contract LeanAccountWith4337Harness is LeanAccountWith4337 {
-    FrameModel immutable MODEL;
-
     constructor(IEntryPoint entryPoint_, address frameHelper_, FrameModel model)
-        LeanAccountWith4337(entryPoint_, frameHelper_)
+        LeanAccount(entryPoint_, frameHelper_)
     {
         MODEL = model;
     }

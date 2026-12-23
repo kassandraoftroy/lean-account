@@ -4,8 +4,8 @@ pragma solidity ^0.8.28;
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {Setup} from "../utils/Setup.sol";
 import {LeanAccount} from "../../src/LeanAccount.sol";
-import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
-import {FrameModel, LeanAccountWith4337Harness, Secp256k1VerifierModel} from "./FrameModel.sol";
+import {FrameCode} from "../../src/libraries/FrameCode.sol";
+import {FrameModel, LeanAccountHarness, ModeledFrameHelper, Secp256k1VerifierModel} from "./FrameModel.sol";
 
 /// Runs the account and proof verifiers with Frame instructions supplied by the test model.
 abstract contract FrameSetup is Setup {
@@ -18,19 +18,25 @@ abstract contract FrameSetup is Setup {
 
     FrameModel model;
     uint256 transactions;
-    /// LeanAccountWith4337, with its instructions answered by the model.
-    LeanAccountWith4337Harness frameCode;
+    /// LeanAccount, with its instructions answered by the model.
+    LeanAccountHarness frameCode;
     bytes aliceBytes;
-    bytes32 aliceFrameKeyHash;
+    bytes32 aliceKeyId;
 
     function setUp() public virtual override {
         super.setUp();
         vm.setEvmVersion("prague");
         model = new FrameModel();
         vm.etch(SECP256K1_VERIFIER, address(new Secp256k1VerifierModel()).code);
-        frameCode = new LeanAccountWith4337Harness(entryPoint, frameHelper, model);
+        frameCode = new LeanAccountHarness(entryPoint, frameHelper, model);
+        vm.etch(authenticatorHelper, address(new ModeledFrameHelper(model)).code);
         aliceBytes = abi.encodePacked(alice);
-        aliceFrameKeyHash = keccak256(abi.encode(alice));
+        aliceKeyId = bytes32(uint256(uint160(alice)));
+    }
+
+    /// Restore the real helper when exercising an EVM without HASCLAIM.
+    function _restoreAuthenticatorHelper() internal {
+        vm.etch(authenticatorHelper, FrameCode.FRAME_HELPER_RUNTIME);
     }
 
     /// Use an actual 7702 designation for the EOA. Only the Frames and 7851 instructions are modeled.
@@ -45,8 +51,8 @@ abstract contract FrameSetup is Setup {
         _proveLeanSphincs(key, 0, sigHash);
     }
 
-    function _missing(uint256 signer, address verifier, bytes32 keyHash) internal pure returns (bytes memory) {
-        return abi.encodeWithSelector(LeanAccountBase.MissingClaim.selector, signer, verifier, keyHash);
+    function _missing(address authenticator, bytes32 keyId) internal pure returns (bytes memory) {
+        return abi.encodeWithSelector(LeanAccount.MissingClaim.selector, authenticator, keyId);
     }
 
     /// A new frame transaction of `sender`, and its signature hash.

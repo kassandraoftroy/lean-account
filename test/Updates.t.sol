@@ -3,15 +3,13 @@ pragma solidity ^0.8.28;
 
 import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
-import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
-import {IPortableImplementation} from "../src/interfaces/IPortableImplementation.sol";
+import {IPortableAccount} from "../src/interfaces/IPortableAccount.sol";
 import {LeanAccount} from "../src/LeanAccount.sol";
-import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
 
 contract NestedMigration is LeanAccount {
-    constructor(address helper) LeanAccount(new Signer[](0), helper) {}
+    constructor(IEntryPoint entryPoint_, address helper) LeanAccount(entryPoint_, helper) {}
 
     function setup(address other) external {
         require(updateNonce() == 2);
@@ -24,62 +22,52 @@ contract UpdatesTest is Setup {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
 
     function test_rotationAndMigrationUseOneUpdateNonceAcrossImplementations() public {
-        LeanSphincsSigner.Key memory key = _key("boot");
-        IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, key);
-        address proxy = factory.getAddress(initial, 0);
-        uint256 deadline = block.timestamp + 1 days;
-        bytes32 digest = initialImplementation.migrationHash(proxy, address(implementation), "", deadline);
-        factory.createAndMigrateWithSig(
-            initial, 0, address(implementation), "", deadline, _hybrid(aliceKey, key, digest)
-        );
-        LeanAccountWith4337 account = LeanAccountWith4337(payable(proxy));
-        vm.deal(proxy, 1 ether);
-        assertEq(account.updateNonce(), 1);
+        LeanSphincsSigner.Key memory key = _key("original");
+        LeanAccount account = _aliceAccount(key);
+        assertEq(account.updateNonce(), 0);
 
-        IPortableAccountCore.Signer[] memory next = _leanSphincsSigners(key.pkSeed, key.pkRoot);
-        bytes[] memory proofs = new bytes[](1);
-        proofs[0] = key.sign(account.setSignersHash(next), 0);
-        PackedUserOperation memory op = _selfOp(account, abi.encodeCall(account.setSigners4337, (next, proofs)));
-        op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
-        _handle(op);
-        assertEq(account.updateNonce(), 2);
-
-        LeanAccount target = new LeanAccount(new IPortableAccountCore.Signer[](0), frameHelper);
-        op = _op(proxy, "", abi.encodeCall(IPortableAccountCore.migrate, (address(target), "")));
+        LeanSphincsSigner.Key memory replacement = _key("replacement");
+        IPortableAccount.Signer memory next = _leanSphincsSigner(replacement.pkSeed, replacement.pkRoot);
+        bytes memory proof = replacement.sign(account.setSignerHash(next), 0);
+        PackedUserOperation memory op = _selfOp(account, abi.encodeCall(account.setSigner4337, (next, proof)));
         op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
+        assertEq(account.updateNonce(), 1);
+
+        LeanAccount target = new LeanAccount(entryPoint, frameHelper);
+        op = _op(address(account), "", abi.encodeCall(IPortableAccount.migrate, (address(target), "")));
+        op.signature = _pack(replacement.sign(entryPoint.getUserOpHash(op), 0));
+        _handle(op);
         assertEq(account.implementation(), address(target));
-        assertEq(account.updateNonce(), 3);
-        _assertSigners(account, next);
+        assertEq(account.updateNonce(), 2);
+        _assertSigner(account, next);
     }
 
     function test_inlineProofAndCurrentAuthorizationCoverTheWholeBatch() public {
         LeanSphincsSigner.Key memory key = _key("current");
-        LeanAccountWith4337 account = _aliceAccount(key);
-        LeanAccountWith4337 target = new LeanAccountWith4337(entryPoint, frameHelper);
+        LeanAccount account = _aliceAccount(key);
+        LeanAccount target = new LeanAccount(entryPoint, frameHelper);
         (address bob, uint256 bobKey) = makeAddrAndKey("bob");
-        IPortableAccountCore.Signer[] memory next = new IPortableAccountCore.Signer[](1);
-        next[0] = _signer(ecdsaVerifier, abi.encodePacked(bob));
-        bytes[] memory proofs = new bytes[](1);
-        proofs[0] = _ecdsa(bobKey, account.setSignersHash(next));
-        bytes memory action = abi.encodeCall(account.setSignersAndMigrate4337, (next, proofs, address(target), ""));
+        IPortableAccount.Signer memory next = _signer(ecdsaAuthenticator, abi.encodePacked(bob));
+        bytes memory proof = _ecdsa(bobKey, account.setSignerHash(next));
+        bytes memory action = abi.encodeCall(account.setSignerAndMigrate4337, (next, proof, address(target), ""));
         PackedUserOperation memory op = _op(address(account), "", action);
 
         bytes32 hash = entryPoint.getUserOpHash(op);
         op.signature = _pack(_ecdsa(aliceKey, hash));
         _expectFailedOp("AA24 signature error");
         _handle(op);
-        op.signature = _hybrid(aliceKey, key, hash);
-        op.callData = abi.encodeCall(account.setSignersAndMigrate4337, (next, proofs, address(implementation), ""));
+        op.signature = _pack(key.sign(hash, 0));
+        op.callData = abi.encodeCall(account.setSignerAndMigrate4337, (next, proof, address(implementation), ""));
         _expectFailedOp("AA24 signature error");
         _handle(op);
 
         op.callData = action;
-        vm.expectCall(address(target), abi.encodeCall(IPortableImplementation.checkSigners, (next)));
+        vm.expectCall(address(target), abi.encodeCall(LeanAccount.checkSigner, (next)));
         _handle(op);
         assertEq(account.updateNonce(), 2);
         assertEq(account.implementation(), address(target));
-        _assertSigners(account, next);
+        _assertSigner(account, next);
         op = _pay(account, 1 ether);
         op.signature = _pack(_ecdsa(bobKey, entryPoint.getUserOpHash(op)));
         _handle(op);
@@ -87,44 +75,72 @@ contract UpdatesTest is Setup {
         assertEq(account.updateNonce(), 2);
     }
 
-    function test_stagedProofSurvivesFailedBatchAndIsConsumedOnRetry() public {
+    function test_stagingAPqProofGrantsNoAuthorityAndKeepsRotationUnderTheSizeLimit() public {
+        LeanSphincsSigner.Key memory current = _key("before");
+        LeanSphincsSigner.Key memory replacement = _key("after");
+        LeanAccount account = _aliceAccount(current);
+        IPortableAccount.Signer memory next = _leanSphincsSigner(replacement.pkSeed, replacement.pkRoot);
+        bytes32 digest = account.setSignerHash(next);
+        bytes memory wrong = current.sign(digest, 0);
+        vm.expectRevert(LeanAccount.InvalidProof.selector);
+        account.proveSigner4337(next, wrong);
+        account.proveSigner4337(next, replacement.sign(digest, 0));
+        assertEq(account.updateNonce(), 0);
+        _assertSigner(account, _leanSphincsSigner(current.pkSeed, current.pkRoot));
+        vm.expectRevert(LeanAccount.NotSelf.selector);
+        account.setSigner4337(next, "");
+
+        PackedUserOperation memory op = _op(address(account), "", "");
+        op.accountGasLimits = bytes32((uint256(499_999) << 128) | 30_000);
+        bytes memory update = bytes.concat(bytes20(0), abi.encode(next, bytes("")));
+        bytes32 hash =
+            account.validationUpdateHash(address(account), 0, account.signer(), entryPoint.getUserOpHash(op), update);
+        op.signature = _updateSignature(update, current.sign(hash, 0));
+        assertLe(abi.encode(op).length, 8192);
+        emit log_named_uint("staged PQ rotation bytes", abi.encode(op).length);
+        _handle(op);
+        _assertSigner(account, next);
+        assertEq(account.updateNonce(), 1);
+        vm.prank(address(account));
+        vm.expectRevert(LeanAccount.InvalidProof.selector);
+        account.setSigner4337(next, "");
+    }
+
+    function test_nestedMigrationRollsBackRotationAndAllowsSignedRetry() public {
         LeanSphincsSigner.Key memory key = _key("current");
-        LeanAccountWith4337 account = _aliceAccount(key);
+        LeanAccount account = _aliceAccount(key);
         LeanSphincsSigner.Key memory replacement = _key("replacement");
-        IPortableAccountCore.Signer[] memory next = _leanSphincsSigners(replacement.pkSeed, replacement.pkRoot);
-        bytes[] memory proofs = new bytes[](1);
-        proofs[0] = replacement.sign(account.setSignersHash(next), 0);
-        account.proveSigners4337(next, proofs);
+        IPortableAccount.Signer memory next = _leanSphincsSigner(replacement.pkSeed, replacement.pkRoot);
+        bytes memory proof = replacement.sign(account.setSignerHash(next), 0);
         assertEq(account.updateNonce(), 0);
 
-        NestedMigration target = new NestedMigration(frameHelper);
+        NestedMigration target = new NestedMigration(entryPoint, frameHelper);
         bytes memory setup = abi.encodeCall(target.setup, (address(implementation)));
-        bytes[] memory staged = new bytes[](0);
-        bytes memory action = abi.encodeCall(account.setSignersAndMigrate4337, (next, staged, address(target), setup));
+        bytes memory action = abi.encodeCall(account.setSignerAndMigrate4337, (next, proof, address(target), setup));
         PackedUserOperation memory op = _op(address(account), "", action);
         bytes32 hash = entryPoint.getUserOpHash(op);
-        op.signature = _hybrid(aliceKey, key, hash);
+        op.signature = _pack(key.sign(hash, 0));
         vm.expectEmit(address(entryPoint));
         emit IEntryPoint.UserOperationRevertReason(
-            hash, address(account), 0, abi.encodeWithSelector(IPortableAccountCore.UpdateNonceChanged.selector)
+            hash, address(account), 0, abi.encodeWithSelector(LeanAccount.UpdateNonceChanged.selector)
         );
         _handle(op);
         assertEq(account.implementation(), address(implementation));
         assertEq(account.updateNonce(), 0);
-        _assertSigners(account, _hybridSigners(alice, key));
+        _assertSigner(account, _leanSphincsSigner(key.pkSeed, key.pkRoot));
 
-        LeanAccountWith4337 other = new LeanAccountWith4337(entryPoint, frameHelper);
-        action = abi.encodeCall(account.setSignersAndMigrate4337, (next, staged, address(other), ""));
+        LeanAccount other = new LeanAccount(entryPoint, frameHelper);
+        action = abi.encodeCall(account.setSignerAndMigrate4337, (next, proof, address(other), ""));
         op = _op(address(account), "", action);
         assertEq(op.nonce, 1);
-        op.signature = _hybrid(aliceKey, key, entryPoint.getUserOpHash(op));
-        assertLe(abi.encode(op).length, 8192);
+        op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
+        assertGt(abi.encode(op).length, 8192);
         _handle(op);
         assertEq(account.implementation(), address(other));
         assertEq(account.updateNonce(), 2);
-        _assertSigners(account, next);
+        _assertSigner(account, next);
         vm.prank(address(entryPoint));
-        vm.expectRevert(LeanAccountWith4337.InvalidProof.selector);
-        account.setSignersAndMigrate4337(next, staged, address(implementation), "");
+        vm.expectRevert(LeanAccount.InvalidProof.selector);
+        account.setSignerAndMigrate4337(next, "", address(implementation), "");
     }
 }

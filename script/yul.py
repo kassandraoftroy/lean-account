@@ -26,7 +26,7 @@ FRAME_CODE = "src/libraries/FrameCode.sol"
 GEAS = shutil.which(os.environ.get("GEAS", "geas"))
 GEAS_VERSION = "v0.3.3"
 UPSTREAM = ROOT / "lib/lean-sphincs/evm"
-UPSTREAM_SHA256 = "7db3396f21d80e180187546b1dd204172cf799421d6c44fbf0754df773868e56"
+UPSTREAM_SHA256 = "a532e24cab33487869588b2ba2018398fe25775ba11305b2f09e63046ff89d7a"
 
 
 def proof_verifier():
@@ -46,9 +46,8 @@ def proof_verifier():
     return "".join((
         section(";;; Scheme parameters", ";;; ABI head"),
         section(";;; Phase-1 message digest", ";;; PROGRAM START"),
-        section(";;; 1. MESSAGE DIGEST", "    iszero "),
-        "    %CheckRoot\n",
-        section(";;; WOTS+C SUBROUTINE", ";;; COLD PATHS").replace("@return_false", "@Reject"),
+        # Skip the ABI dispatch label and use the adapter's exported Geas macro at both exits.
+        section("verify:", ";;; MACROS: ABI").removeprefix("verify:").replace("%return_bool", "%ReturnBool"),
         text[text.index(";;; MACROS: MERKLE"):],
     ))
 
