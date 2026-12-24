@@ -68,13 +68,24 @@ public key or policy data to construct proofs for hashed IDs.
 
 All bundled authenticators implement [IAuthenticator](src/interfaces/IAuthenticator.sol).
 LeanAccount4337 calls `keystore.authenticate(account, digest, auth)` with
-`auth = authenticator (20 bytes) ‖ key ‖ inline proof`. The Keystore checks that the
+`auth = authenticator (20 bytes) ‖ key ‖ optional inline proof`. The Keystore checks that the
 authenticator returning the ID matches the registered row for this account.
 
-[DefaultAuthenticators](src/libraries/DefaultAuthenticators.sol) pins the same addresses across
-chains for [`FrameEcdsaAuthenticator` and `FrameLeanSphincsAuthenticator`](src/authenticators/FrameAuthenticators.sol)
-and their hybrid wrapper. Inline proofs work without Frames. With a key alone, these
-authenticators check `HASCLAIM` for the required proofs.
+### Choosing a proof mode
+
+| Mode | ECDSA | leanSPHINCS |
+| --- | --- | --- |
+| Inline only | [EcdsaAuthenticator](src/authenticators/EcdsaAuthenticator.sol) | [LeanSphincsAuthenticator](src/authenticators/LeanSphincsAuthenticator.sol) |
+| Inline or Frame claim (default) | [FrameEcdsaAuthenticator](src/authenticators/FrameEcdsaAuthenticator.sol) | [FrameLeanSphincsAuthenticator](src/authenticators/FrameLeanSphincsAuthenticator.sol) |
+
+[DefaultAuthenticators](src/libraries/DefaultAuthenticators.sol) pins the dual-mode contracts
+and their [hybrid](src/authenticators/HybridAuthenticator.sol) across chains. The wallet selects
+the proof mode by what it supplies. A key alone requests `HASCLAIM` for the digest. Appending
+a signature selects inline verification, which works for off-chain ERC-1271 checks and ERC-4337
+without Frames. Invalid signatures fail even if a matching claim exists. The separate
+`authenticateTransaction` entry point accepts only a key and checks the current transaction claim.
+
+### Enrollment and encodings
 
 For factory prediction and the rotation helpers, [IKeyId](src/interfaces/IKeyId.sol) adds
 `keyId(key)` as a required enrollment check. A plain ERC-7913 verifier needs an authenticator
@@ -89,11 +100,13 @@ route. Before prefunding a native account, check that its authenticator supports
 | [ECDSA](src/authenticators/EcdsaAuthenticator.sol) | Packed 20-byte nonzero Ethereum address | Address left-padded to 32 bytes | `r ‖ s ‖ v` with low s and v of 27 or 28 |
 | [Hybrid](src/authenticators/HybridAuthenticator.sol) | ECDSA address ‖ leanSPHINCS key (60 bytes) | `keccak256(key)` | ECDSA signature ‖ leanSPHINCS signature (6,837 bytes) |
 
-The two single-key authenticators also expose ERC-7913 `verify` and `isKey` for direct use.
+The inline and dual-mode single-key authenticators also expose ERC-7913 `verify` for direct use.
+Use `keyId(key)` to check the encoding and obtain its ID. A zero result means the key is invalid.
 **Hybrid requires both signatures.** Use
 [`DefaultAuthenticators.hybridSigner(owner, seed, root)`](src/libraries/DefaultAuthenticators.sol)
 to build a single signer for deployment or rotation. Sign the same digest with
-both keys. The [hybrid tests](test/Hybrid.t.sol) cover both factors.
+both keys. Supply both inline signatures or both claims. The [hybrid tests](test/Hybrid.t.sol)
+cover both factors. The [Frame tests](test/frame/Frames.t.sol) cover proof selection.
 
 ## Predict and deploy an account
 

@@ -19,23 +19,23 @@ contract LeanSphincsAuthenticator is InlineAuthenticator {
         leanSphincs = leanSphincs_;
     }
 
-    /// @dev A zero root is not a key: it is an argument left unset.
-    function isKey(bytes calldata key) public pure returns (bool) {
-        return key.length == LeanSphincs.PUBLIC_KEY_BYTES && bytes20(key[20:]) != 0;
-    }
-
-    function verify(bytes calldata key, bytes32 hash, bytes calldata signature) public view override returns (bytes4) {
-        // The upstream EVM verifier reverts on a noncanonical signature length.
-        if (signature.length != LeanSphincs.SIGNATURE_BYTES) return 0xffffffff;
-        // Even a placeholder key should run the verifier during gas estimation.
-        bool validKey = isKey(key);
-        bytes memory pk = validKey ? key : new bytes(LeanSphincs.PUBLIC_KEY_BYTES);
-        bool verified = leanSphincs.verify(pk, abi.encodePacked(hash, bytes8(0)), signature);
-        if (!validKey || !verified) return 0xffffffff;
-        return this.verify.selector;
-    }
-
+    /// @dev A zero root indicates an unset key. A zero seed is valid.
     function keyId(bytes calldata key) public pure override returns (bytes32) {
-        return isKey(key) ? keccak256(key) : bytes32(0);
+        if (key.length != LeanSphincs.PUBLIC_KEY_BYTES || bytes20(key[20:]) == 0) return 0;
+        return keccak256(key);
+    }
+
+    function _verifiedId(bytes calldata key, bytes32 hash, bytes calldata signature)
+        internal
+        view
+        override
+        returns (bytes32)
+    {
+        // The upstream EVM verifier reverts on a noncanonical signature length.
+        if (signature.length != LeanSphincs.SIGNATURE_BYTES) return 0;
+        // Even a placeholder key should run the verifier during gas estimation.
+        bytes32 id = keyId(key);
+        bytes memory pk = id != 0 ? key : new bytes(LeanSphincs.PUBLIC_KEY_BYTES);
+        return leanSphincs.verify(pk, abi.encodePacked(hash, bytes8(0)), signature) ? id : bytes32(0);
     }
 }

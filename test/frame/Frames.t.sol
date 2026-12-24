@@ -8,7 +8,8 @@ import {LeanSphincsAuthenticator} from "../../src/authenticators/LeanSphincsAuth
 import {IAuthenticator} from "../../src/interfaces/IAuthenticator.sol";
 import {IKeyId} from "../../src/interfaces/IKeyId.sol";
 import {LeanAccount4337} from "../../src/LeanAccount4337.sol";
-import {FrameEcdsaAuthenticator, FrameLeanSphincsAuthenticator} from "../../src/authenticators/FrameAuthenticators.sol";
+import {FrameEcdsaAuthenticator} from "../../src/authenticators/FrameEcdsaAuthenticator.sol";
+import {FrameLeanSphincsAuthenticator} from "../../src/authenticators/FrameLeanSphincsAuthenticator.sol";
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {FrameModel} from "./FrameModel.sol";
@@ -79,8 +80,30 @@ contract FramesTest is FrameSetup {
         assertEq(inlinePq.authenticateTransaction(publicKey), bytes32(0));
         assertEq(frameEcdsa.authenticateTransaction(aliceBytes), aliceKeyId);
         assertEq(framePq.authenticateTransaction(publicKey), keccak256(publicKey));
+        assertEq(frameEcdsa.authenticateTransaction(bytes.concat(aliceBytes, _ecdsa(aliceKey, hash))), bytes32(0));
+        assertEq(framePq.authenticateTransaction(bytes.concat(publicKey, hex"00")), bytes32(0));
         assertEq(frameEcdsa.keyId(aliceBytes), inlineEcdsa.keyId(aliceBytes));
         assertEq(framePq.keyId(publicKey), inlinePq.keyId(publicKey));
+    }
+
+    function test_inlineProofsNeverConsultLiveClaims() public {
+        bytes32 hash = keccak256("inline only");
+        LeanSphincsSigner.Key memory key = _key("inline");
+        bytes memory pk = _publicKey(key);
+        bytes memory proof = key.sign(hash, 0);
+        _begin(bundler);
+        _proveEcdsa(aliceKey, hash, hash);
+        model.proofFrame40(LEAN_SPHINCS_VERIFIER, pk, hash, 0, proof);
+        assertEq(frameEcdsa.authenticate(hash, aliceBytes), aliceKeyId);
+        assertEq(framePq.authenticate(hash, pk), keccak256(pk));
+
+        vm.expectCall(frameHelper, bytes(""), 0);
+        assertEq(frameEcdsa.authenticate(hash, bytes.concat(aliceBytes, _ecdsa(aliceKey, hash))), aliceKeyId);
+        assertEq(framePq.authenticate(hash, bytes.concat(pk, proof)), keccak256(pk));
+        assertEq(frameEcdsa.authenticate(hash, bytes.concat(aliceBytes, _ecdsa(aliceKey, bytes32(0)))), bytes32(0));
+        assertEq(framePq.authenticate(hash, bytes.concat(pk, _flipped(proof, proof.length - 1, 0))), bytes32(0));
+        assertEq(frameEcdsa.authenticate(hash, bytes.concat(aliceBytes, hex"00")), bytes32(0));
+        assertEq(framePq.authenticate(hash, bytes.concat(pk, hex"00")), bytes32(0));
     }
 
     function test_onlyFullKeystoreRowsCanAuthorizeTransactions() public {

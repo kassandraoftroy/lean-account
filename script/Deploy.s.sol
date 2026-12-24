@@ -8,7 +8,8 @@ import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
 import {DefaultAuthenticators} from "../src/libraries/DefaultAuthenticators.sol";
 import {FrameCode} from "../src/libraries/FrameCode.sol";
 import {HybridAuthenticator} from "../src/authenticators/HybridAuthenticator.sol";
-import {FrameEcdsaAuthenticator, FrameLeanSphincsAuthenticator} from "../src/authenticators/FrameAuthenticators.sol";
+import {FrameEcdsaAuthenticator} from "../src/authenticators/FrameEcdsaAuthenticator.sol";
+import {FrameLeanSphincsAuthenticator} from "../src/authenticators/FrameLeanSphincsAuthenticator.sol";
 import {DeterministicDeploy} from "./DeterministicDeploy.sol";
 
 address constant ENTRY_POINT_V09 = 0x433709009B8330FDa32311DF1C2AFA402eD8D009;

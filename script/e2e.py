@@ -42,9 +42,10 @@ FUNDER_KEY = os.environ.get("PRIVATE_KEY") or sys.exit("PRIVATE_KEY is not set")
 FACTORY = os.environ.get("LEAN_ACCOUNT_FACTORY") or sys.exit("LEAN_ACCOUNT_FACTORY is not set")
 DEPLOYMENT_NONCE = os.environ.get("DEPLOYMENT_NONCE", "0")
 BUNDLER = os.environ.get("BUNDLER_URL")
-STATE_PROFILE = "universal-account:keystore:leanSPHINCS:160-v1"
 # Deploy.s.sol checks the adapter address and code against DefaultAuthenticators.sol.
-LEAN_SPHINCS = "0x4F21e720487c4c5Cf80E69945a423291dBb1fa05"
+LEAN_SPHINCS = "0xA50488c9FA95eE1d2f622B81FEB64196633C3Baa"
+# Changing the authenticator changes the predicted account even for the same public key.
+STATE_PROFILE = f"universal-account:keystore:leanSPHINCS:160-v1:{LEAN_SPHINCS}"
 OP = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)"
 BATCH_MODE = "0x01" + "00" * 31  # ERC-7821 atomic batch without opData
 USER_OPERATION_EVENT = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f"

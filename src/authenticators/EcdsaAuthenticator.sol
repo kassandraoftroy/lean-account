@@ -10,21 +10,23 @@ import {InlineAuthenticator} from "./InlineAuthenticator.sol";
 contract EcdsaAuthenticator is InlineAuthenticator {
     constructor() InlineAuthenticator(20) {}
 
-    function isKey(bytes calldata key) public pure returns (bool) {
+    function keyId(bytes calldata key) public pure override returns (bytes32) {
+        if (key.length != 20) return 0;
+        // The zero address naturally maps to the invalid ID.
         // forge-lint: disable-next-line(unsafe-typecast): the key is 20 bytes
-        return key.length == 20 && bytes20(key) != 0;
+        return bytes32(uint256(uint160(bytes20(key))));
     }
 
-    function verify(bytes calldata key, bytes32 hash, bytes calldata signature) public pure override returns (bytes4) {
+    function _verifiedId(bytes calldata key, bytes32 hash, bytes calldata signature)
+        internal
+        pure
+        override
+        returns (bytes32)
+    {
         // Gas estimation with a placeholder key must still pay for recovery.
         (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecoverCalldata(hash, signature);
-        // forge-lint: disable-next-line(unsafe-typecast): isKey checks that the key is 20 bytes
-        if (!isKey(key) || err != ECDSA.RecoverError.NoError || recovered != address(bytes20(key))) return 0xffffffff;
-        return this.verify.selector;
-    }
-
-    function keyId(bytes calldata key) public pure override returns (bytes32) {
-        // forge-lint: disable-next-line(unsafe-typecast): isKey checks the exact length.
-        return isKey(key) ? bytes32(uint256(uint160(bytes20(key)))) : bytes32(0);
+        bytes32 id = keyId(key);
+        if (err != ECDSA.RecoverError.NoError || id != bytes32(uint256(uint160(recovered)))) return 0;
+        return id;
     }
 }

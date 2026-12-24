@@ -5,7 +5,8 @@ import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
 import {Setup} from "../utils/Setup.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {FrameCode} from "../../src/libraries/FrameCode.sol";
-import {FrameEcdsaAuthenticator, FrameLeanSphincsAuthenticator} from "../../src/authenticators/FrameAuthenticators.sol";
+import {FrameEcdsaAuthenticator} from "../../src/authenticators/FrameEcdsaAuthenticator.sol";
+import {FrameLeanSphincsAuthenticator} from "../../src/authenticators/FrameLeanSphincsAuthenticator.sol";
 import {FrameModel, ModeledFrameHelper, Secp256k1VerifierModel} from "./FrameModel.sol";
 
 abstract contract FrameSetup is Setup {

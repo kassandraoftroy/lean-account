@@ -30,7 +30,7 @@ contract HybridAuthenticator is IAuthenticator, IKeyId {
     }
 
     function keyId(bytes calldata key) external view returns (bytes32) {
-        if (key.length != KEY_LENGTH || !ecdsa.isKey(key[:20]) || !leanSphincs.isKey(key[20:])) return 0;
+        if (key.length != KEY_LENGTH || ecdsa.keyId(key[:20]) == 0 || leanSphincs.keyId(key[20:]) == 0) return 0;
         return keccak256(key);
     }
 
