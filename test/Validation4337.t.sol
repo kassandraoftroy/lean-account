@@ -330,7 +330,7 @@ contract Validation4337Test is Setup {
         LeanAccount4337 account = LeanAccount4337(payable(alice));
         vm.deal(alice, 1 ether);
         IPortableAccountCore.Signer memory initial = _owner(alice);
-        bytes memory proof = _ecdsa(aliceKey, implementation.sponsoredSetupHash(alice, initial));
+        bytes memory proof = _ecdsa(aliceKey, implementation.setup7702Hash(alice, initial));
         vm.prank(address(entryPoint.senderCreator()));
         account.initialize7702(initial, proof);
         PackedUserOperation memory op = _op(alice, "", "");

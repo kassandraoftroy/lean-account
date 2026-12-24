@@ -5,6 +5,7 @@ import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
 import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
 import {IAuthenticator} from "../src/interfaces/IAuthenticator.sol";
 import {IKeyId} from "../src/interfaces/IKeyId.sol";
+import {IKeystore} from "../src/interfaces/IKeystore.sol";
 import {LeanAccount4337} from "../src/LeanAccount4337.sol";
 import {IPortableAccountFrames} from "../src/interfaces/IPortableAccountFrames.sol";
 import {UniversalAccountFactory, UniversalAccountDeployment} from "../src/UniversalAccountFactory.sol";
@@ -20,9 +21,10 @@ contract ExpensiveRegistration is IKeyId {
 
 contract UniversalAccountFactoryTest is Setup {
     function _deploymentCode(IPortableAccountCore.Signer memory initial) private view returns (bytes memory) {
-        bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
         return
-            abi.encodePacked(type(UniversalAccountDeployment).creationCode, abi.encode(address(implementation), init));
+            abi.encodePacked(
+                type(UniversalAccountDeployment).creationCode, abi.encode(address(implementation), initial)
+            );
     }
 
     function test_addressCommitsToImplementationAuthenticatorKeyAndIndex() public {
@@ -70,6 +72,7 @@ contract UniversalAccountFactoryTest is Setup {
         IPortableAccountCore.Signer memory initial = _signer(ecdsaAuthenticator, abi.encodePacked(alice));
         address predicted = factory.getAddress(initial, 0);
         vm.expectCall(factory.frameHelper(), bytes(""), 0);
+        vm.expectCall(address(keystore), abi.encodePacked(IKeystore.authenticateTransaction.selector), 0);
         vm.prank(address(entryPoint.senderCreator()));
         assertEq(factory.createAccount(initial, 0), predicted);
         assertGt(predicted.code.length, 0);

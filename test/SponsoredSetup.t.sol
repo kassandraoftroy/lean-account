@@ -42,7 +42,7 @@ contract SponsoredSetupTest is Setup {
     }
 
     function _setupProof(IPortableAccountCore.Signer memory signer) internal view returns (bytes memory) {
-        return _ecdsa(aliceKey, implementation.sponsoredSetupHash(alice, signer));
+        return _ecdsa(aliceKey, implementation.setup7702Hash(alice, signer));
     }
 
     function test_sponsorPaysForDelegationSetupAndFirstAction() public {
@@ -239,17 +239,17 @@ contract SponsoredSetupTest is Setup {
             vm.toString(signer.key),
             '"}}}'
         );
-        assertEq(implementation.sponsoredSetupHash(alice, signer), vm.eip712HashTypedData(typedData));
+        assertEq(implementation.setup7702Hash(alice, signer), vm.eip712HashTypedData(typedData));
     }
 
     function test_sponsoredSetupDomain() public {
         LeanSphincsSigner.Key memory key = _key("new PQ key");
         IPortableAccountCore.Signer memory signer = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        bytes32 digest = implementation.sponsoredSetupHash(alice, signer);
-        assertNotEq(digest, implementation.sponsoredSetupHash(recipient, signer));
+        bytes32 digest = implementation.setup7702Hash(alice, signer);
+        assertNotEq(digest, implementation.setup7702Hash(recipient, signer));
         LeanAccount4337 other = new LeanAccount4337(entryPoint, keystore);
-        assertNotEq(digest, other.sponsoredSetupHash(alice, signer));
+        assertNotEq(digest, other.setup7702Hash(alice, signer));
         vm.chainId(block.chainid + 1);
-        assertNotEq(digest, implementation.sponsoredSetupHash(alice, signer));
+        assertNotEq(digest, implementation.setup7702Hash(alice, signer));
     }
 }

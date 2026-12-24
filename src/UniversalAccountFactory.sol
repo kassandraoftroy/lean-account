@@ -89,9 +89,7 @@ contract UniversalAccountFactory {
     }
 
     function _initCode(IPortableAccountCore.Signer calldata initial) private view returns (bytes memory code) {
-        bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
-        code =
-            abi.encodePacked(type(UniversalAccountDeployment).creationCode, abi.encode(address(implementation), init));
+        code = abi.encodePacked(type(UniversalAccountDeployment).creationCode, abi.encode(implementation, initial));
         require(code.length <= MAX_INITCODE_SIZE, InitCodeTooLarge(code.length));
     }
 }
@@ -99,13 +97,21 @@ contract UniversalAccountFactory {
 /// @dev Identical initcode for both routes. The initializer registers the key from the
 ///      account being created. Only the proxy route stores an implementation address.
 contract UniversalAccountDeployment is Proxy {
-    constructor(address implementation, bytes memory init) {
+    error InvalidTransactionProof();
+
+    constructor(LeanAccount4337 implementation, IPortableAccountCore.Signer memory initial) {
         UniversalAccountFactory factory = UniversalAccountFactory(msg.sender);
         address helper = factory.creationHelper();
+        bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
         if (helper == address(0)) {
-            ERC1967Utils.upgradeToAndCall(implementation, init);
+            ERC1967Utils.upgradeToAndCall(address(implementation), init);
         } else {
-            Address.functionDelegateCall(implementation, init);
+            bytes32 enrolled = abi.decode(Address.functionDelegateCall(address(implementation), init), (bytes32));
+            // Reuse the same PROOF frame(s) as the Default Account's subsequent VERIFY.
+            bytes memory auth = abi.encodePacked(initial.authenticator, initial.key);
+            (bytes32 id, bytes12 config) = implementation.keystore().authenticateTransaction(address(this), auth);
+            require(id == enrolled && config == 0, InvalidTransactionProof());
+
             // Operation 5 executes SETSELFDELEGATE in the new account's context. EIP-7851
             // deposits the pending indicator only if initcode returns no runtime bytes.
             Address.functionDelegateCall(

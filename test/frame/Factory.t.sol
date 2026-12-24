@@ -55,8 +55,7 @@ contract FrameFactoryTest is FrameSetup {
         bytes32 slot = bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1);
         assertEq(vm.load(sender, slot), bytes32(0));
 
-        // Model the proposed native account consulting the Keystore for its VERIFY frame.
-        // No Solidity account is called at the default account address.
+        // The modeled native VERIFY frame reuses the constructor's claim without another proof.
         assertEq(_transactionSigner(sender, initial), keccak256(initial.key));
         (uint256 all, uint256 full) = keystore.signerCount(sender);
         assertEq(all, 1);
@@ -94,6 +93,39 @@ contract FrameFactoryTest is FrameSetup {
         assertEq(model.pendingDelegate(sender), address(0));
     }
 
+    function test_defaultDeploymentRequiresMatchingClaimBeforeDelegation() public {
+        IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
+        address sender = factory.getAddress(initial, 0);
+        vm.expectCall(address(model), abi.encodeCall(model.setSelfDelegate, (address(0x8141))), 0);
+        _begin(sender);
+        _expectInvalidTransactionProof(initial, sender);
+
+        (, uint256 bobKey) = makeAddrAndKey("bob");
+        _proveEcdsa(bobKey, 0, _begin(sender));
+        _expectInvalidTransactionProof(initial, sender);
+    }
+
+    function test_defaultDeploymentRejectsADifferentIdOrNonzeroConfig() public {
+        IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
+        address sender = factory.getAddress(initial, 0);
+        _proveEcdsa(aliceKey, 0, _begin(sender));
+        bytes memory query = abi.encodeCall(keystore.authenticateTransaction, (sender, _auth(initial)));
+        vm.mockCall(address(keystore), query, abi.encode(bytes32(uint256(1)), bytes12(0)));
+        _expectInvalidTransactionProof(initial, sender);
+        vm.mockCall(address(keystore), query, abi.encode(aliceKeyId, bytes12(uint96(1))));
+        _expectInvalidTransactionProof(initial, sender);
+    }
+
+    function _expectInvalidTransactionProof(IPortableAccountCore.Signer memory initial, address sender) private {
+        vm.prank(FRAME_ENTRY_POINT);
+        vm.expectRevert(UniversalAccountDeployment.InvalidTransactionProof.selector);
+        factory.createAccount(initial, 0);
+        _assertNoSigner(sender);
+        assertEq(model.pendingDelegate(sender), address(0));
+        assertEq(factory.creationHelper(), address(0));
+        assertEq(sender.code.length, 0);
+    }
+
     function test_defaultDeploymentCannotReplaceAnExistingProxy() public {
         UniversalAccountFactory universal = new UniversalAccountFactory(implementation, frameHelper);
         IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
@@ -114,9 +146,10 @@ contract FrameFactoryTest is FrameSetup {
     function test_defaultDeploymentRejectsPaddedEcdsaKeyEvenWhenPredictionIsSkipped() public {
         // A client can compute CREATE2 locally without running the factory's enrollment check.
         IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, abi.encode(alice));
-        bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
         bytes32 hash = keccak256(
-            abi.encodePacked(type(UniversalAccountDeployment).creationCode, abi.encode(address(implementation), init))
+            abi.encodePacked(
+                type(UniversalAccountDeployment).creationCode, abi.encode(address(implementation), initial)
+            )
         );
         address sender = Create2.computeAddress(bytes32(0), hash, address(factory));
         _begin(sender);
@@ -134,7 +167,7 @@ contract FrameFactoryTest is FrameSetup {
         UniversalAccountFactory universal = new UniversalAccountFactory(implementation, frameHelper);
         IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
         address sender = universal.getAddress(initial, 0);
-        _begin(sender);
+        _proveEcdsa(aliceKey, 0, _begin(sender));
         vm.prank(FRAME_ENTRY_POINT);
         vm.expectRevert(UniversalAccountFactory.DelegationFailed.selector);
         universal.createAccount(initial, 0);

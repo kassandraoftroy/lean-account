@@ -29,8 +29,9 @@ selects the route without a flag or a probe for Frames support.
 ```
 
 > [!WARNING]
-> **The native route is experimental.** It assumes a Default Account that reads the shared
-> Keystore. The [EIP-8141 draft](https://eips.ethereum.org/EIPS/eip-8141#account-key) reads
+> **The native route is experimental.** It assumes a Default Account that reads the same
+> Keystore instance as LeanAccount4337, as proposed in [EIP PR #13025](https://github.com/ethereum/EIPs/pull/13025).
+> The [EIP-8141 draft](https://eips.ethereum.org/EIPS/eip-8141#account-key) reads
 > local key slots that this factory never writes. Using the native route under those rules
 > could leave funds inaccessible. The ERC-4337 route works without Frames.
 
@@ -120,9 +121,8 @@ Prediction and both deployment routes reject encoded CREATE2 initcode larger tha
 IPortableAccountCore.Signer memory initial = IPortableAccountCore.Signer(authenticator, publicKey);
 address sender = factory.getAddress(initial, index);
 
-bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
 bytes32 initHash = keccak256(abi.encodePacked(
-    type(UniversalAccountDeployment).creationCode, abi.encode(address(factory.implementation()), init)
+    type(UniversalAccountDeployment).creationCode, abi.encode(address(factory.implementation()), initial)
 ));
 assert(sender == Create2.computeAddress(bytes32(index), initHash, address(factory)));
 ```
@@ -133,7 +133,8 @@ calculation. Match the factory, implementation and authenticator addresses, crea
 encoded initial key and index across chains. Pin the build, deployer, salts and dependencies,
 including the Keystore and Frames helper. See the [prediction tests](test/UniversalAccountFactory.t.sol).
 
-**Breaking change.** Recompute predictions and signatures for this build. Existing local-signer wallets
+**Breaking change.** The constructor now takes the initial signer directly in place of encoded
+initializer calldata. Recompute predictions and signatures for this build. Existing local-signer wallets
 require explicit enrollment before a switch to Keystore-based authentication. Keep the original deployment
 inputs and keys for previously funded addresses. Each chain keeps its own Keystore rows and nonces.
 Rotation on one chain does not secure an unused address elsewhere.
@@ -181,12 +182,15 @@ Allow gas for a cold signer row even if an invalid estimation signature skips th
 In the [Frames model](test/frame/Factory.t.sol), proof frames for each required key precede
 deployment. A DEFAULT frame calls `createAccount(initial, index)` through the Frames entry
 point (`0xaa`). The factory requires `TXPARAM_SENDER` to match the predicted address and sets
-a transient helper address. The constructor enrolls the key and executes
+a transient helper address. The constructor enrolls the key, then calls
+`keystore.authenticateTransaction(address(this), auth)` with `auth = authenticator ‖ key`.
+The result must match the enrolled ID with `config == 0`. Failure rolls back enrollment.
+Only after that check does the constructor execute
 [SETSELFDELEGATE](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate) with the provisional
 default marker `0x8141`. The factory checks that the protocol deposited the expected indicator.
 
-The modeled Default Account calls `keystore.authenticateTransaction(account, auth)` during
-VERIFY. It must support the enrolled authenticator. The current
+The modeled Default Account calls `keystore.authenticateTransaction(account, auth)` again during
+VERIFY. Both checks use the same transaction claims, so each key signs only once. The current
 [Frames mempool rules](https://eips.ethereum.org/EIPS/eip-8141#mempool) restrict deployment
 during validation. Assume private or local inclusion.
 
@@ -247,7 +251,8 @@ validation updates for the account in that transaction. See [the update tests](t
 
 An existing EOA can delegate directly to the implementation. Both self-funded and sponsored
 [EIP-7702 setup](test/SponsoredSetup.t.sol) use the ERC-4337 `0x7702` path. The EOA separately signs
-`sponsoredSetupHash(account, initial)` and the incoming signer authorizes the UserOperation.
+`setup7702Hash(account, initial)` and the incoming signer authorizes the UserOperation.
+The EIP-712 primary type remains `Initialize4337`.
 Only EntryPoint's `SenderCreator` can call `initialize7702(initial, authorization)`.
 The paymaster is optional. The factory uses `initialize4337(initial)` only during construction.
 The original ECDSA key retains control while it can redelegate the account.

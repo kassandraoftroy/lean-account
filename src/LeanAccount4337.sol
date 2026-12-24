@@ -149,11 +149,11 @@ contract LeanAccount4337 is IPortableAccountClassic, IAccount, ERC7821, IExecuti
 
     // ERC-4337
 
-    /// @notice Enroll during account creation, before runtime code is installed.
-    function initialize4337(Signer calldata initial) external {
+    /// @notice Enroll before runtime code is installed and return the registered key ID.
+    function initialize4337(Signer calldata initial) external returns (bytes32) {
         _requireUninitialized();
         require(address(this).code.length == 0, NotInitializer());
-        _addSigner(initial);
+        return _addSigner(initial);
     }
 
     /// @notice EIP-7702 setup through SenderCreator, with or without a paymaster.
@@ -163,13 +163,13 @@ contract LeanAccount4337 is IPortableAccountClassic, IAccount, ERC7821, IExecuti
         require(msg.sender == senderCreator, NotInitializer());
         require(address(this).codehash == keccak256(abi.encodePacked(hex"ef0100", IMPLEMENTATION)), NotInitializer());
         (address recovered, ECDSA.RecoverError err,) =
-            ECDSA.tryRecoverCalldata(sponsoredSetupHash(address(this), initial), authorization);
+            ECDSA.tryRecoverCalldata(setup7702Hash(address(this), initial), authorization);
         require(err == ECDSA.RecoverError.NoError && recovered == address(this), InvalidProof());
         _addSigner(initial);
     }
 
     /// @notice Call on the implementation before signing the delegation. This authorization is for setup only.
-    function sponsoredSetupHash(address account, Signer memory initial) public view returns (bytes32) {
+    function setup7702Hash(address account, Signer memory initial) public view returns (bytes32) {
         bytes32 message = keccak256(abi.encode(INITIALIZE_TYPEHASH, IMPLEMENTATION, _hashSigner(initial)));
         return _typedDataHash(account, message);
     }
