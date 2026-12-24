@@ -2,7 +2,7 @@
 pragma solidity ^0.8.28;
 
 import {IKeyId} from "../interfaces/IKeyId.sol";
-import {IPortableAccount} from "../interfaces/IPortableAccount.sol";
+import {IPortableAccountCore} from "../interfaces/IPortableAccountCore.sol";
 import {IAuthenticator} from "../interfaces/IAuthenticator.sol";
 
 library SignerValidation {
@@ -15,26 +15,8 @@ library SignerValidation {
         }
     }
 
-    function keyId(IPortableAccount.Signer memory signer) internal view returns (bytes32) {
+    function keyId(IPortableAccountCore.Signer memory signer) internal view returns (bytes32) {
         if (signer.key.length == 0) return 0;
         return _word(signer.authenticator, abi.encodeCall(IKeyId.keyId, (signer.key)));
-    }
-
-    function verify(IPortableAccount.Signer memory signer, bytes32 id, bytes32 hash, bytes memory proof)
-        internal
-        view
-        returns (bool)
-    {
-        if (hash == 0 || id == 0 || signer.key.length == 0 || proof.length == 0) return false;
-        return _word(
-            signer.authenticator, abi.encodeCall(IAuthenticator.authenticate, (hash, bytes.concat(signer.key, proof)))
-        ) == id;
-    }
-
-    function authenticate(IPortableAccount.Signer memory signer, bytes32 hash) internal view returns (bytes32) {
-        bytes memory input = hash == 0
-            ? abi.encodeCall(IAuthenticator.authenticateTransaction, (signer.key))
-            : abi.encodeCall(IAuthenticator.authenticate, (hash, signer.key));
-        return _word(signer.authenticator, input);
     }
 }

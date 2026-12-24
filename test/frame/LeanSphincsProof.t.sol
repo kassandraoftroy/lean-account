@@ -12,6 +12,13 @@ contract LeanSphincsProofTest is Setup {
     uint256 constant CLAIM = 2 + 40 + 40;
     uint256 constant INPUT = CLAIM + LEAN_SPHINCS_SIGNATURE;
 
+    address leanSphincsProof;
+
+    function setUp() public override {
+        super.setUp();
+        leanSphincsProof = _deploy(FrameCode.LEAN_SPHINCS_PROOF);
+    }
+
     /// The claim contains the full public key. Only the signature follows the claim.
     function _input(bytes memory publicKey, bytes32 message, bytes memory signature)
         internal

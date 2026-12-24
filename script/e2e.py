@@ -14,9 +14,9 @@ lib/lean-sphincs/evm/sphincs.py (key generation can take several minutes).
 
     RPC_URL                    the chain
     PRIVATE_KEY                a test key that funds the account and the handleOps sender
-    LEAN_ACCOUNT_FACTORY       the LeanAccountFactory address from Deploy.s.sol
+    LEAN_ACCOUNT_FACTORY       the UniversalAccountFactory address from Deploy.s.sol
     DEPLOYMENT_NONCE           optional uint256 account index for these keys (defaults to 0)
-    FIRST_WALLET               optional trusted portable implementation. Deploy, install it and stop.
+    FIRST_WALLET               optional trusted implementation using the same Keystore. Deploy, install it and stop.
     BUNDLER_URL                optional ERC-4337 bundler
     E2E_STATE                  optional file of keys, reusable across account indices
     RECIPIENT                  optional payment recipient (defaults to the address of PRIVATE_KEY)
@@ -42,9 +42,9 @@ FUNDER_KEY = os.environ.get("PRIVATE_KEY") or sys.exit("PRIVATE_KEY is not set")
 FACTORY = os.environ.get("LEAN_ACCOUNT_FACTORY") or sys.exit("LEAN_ACCOUNT_FACTORY is not set")
 DEPLOYMENT_NONCE = os.environ.get("DEPLOYMENT_NONCE", "0")
 BUNDLER = os.environ.get("BUNDLER_URL")
-STATE_PROFILE = "lean-single-authenticator:leanSPHINCS:160-v1"
+STATE_PROFILE = "universal-account:keystore:leanSPHINCS:160-v1"
 # Deploy.s.sol checks the adapter address and code against DefaultAuthenticators.sol.
-LEAN_SPHINCS = "0x6866852EDB21684F6AB5c1a77C504169385cc97a"
+LEAN_SPHINCS = "0x4F21e720487c4c5Cf80E69945a423291dBb1fa05"
 OP = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)"
 BATCH_MODE = "0x01" + "00" * 31  # ERC-7821 atomic batch without opData
 USER_OPERATION_EVENT = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f"
@@ -76,6 +76,7 @@ def word(high, low):
 class Signer:
     def __init__(self, seed):
         self.pk, self.sk = sphincs.keygen(bytes.fromhex(seed), sphincs.STANDARD)
+        self.id = "0x" + sphincs.keccak256(self.pk).hex()
         self.record = "(%s,0x%s)" % (LEAN_SPHINCS, self.pk.hex())
 
     def sign(self, digest):
@@ -89,6 +90,7 @@ class Signer:
 class Account:
     def __init__(self):
         self.implementation = call(FACTORY, "implementation()(address)")
+        self.keystore = call(self.implementation, "keystore()(address)")
         self.entry_point = call(self.implementation, "entryPoint()(address)")
         if cast("code", self.entry_point, "--rpc-url", RPC) == "0x":
             sys.exit("this chain has no EntryPoint v0.9")
@@ -122,9 +124,16 @@ class Account:
             sys.exit("the account already has a delegation")
         if call(self.address, "implementation()(address)").lower() != self.implementation.lower():
             sys.exit("this address is already in use by a different account")
-        authenticator, key = json.loads(call(self.address, "signer()((address,bytes))", "--json"))[0]
+        return self.registered_signer()
+
+    def registered_signer(self):
+        counts = json.loads(call(self.keystore, "signerCount(address)(uint256,uint256)", self.address, "--json"))
+        if tuple(map(int, counts)) != (1, 1):
+            sys.exit("expected exactly one full key and no other Keystore rows")
         for signer in (self.initial, self.next):
-            if authenticator.lower() == LEAN_SPHINCS.lower() and bytes.fromhex(key[2:]) == signer.pk:
+            config, authenticator = json.loads(call(self.keystore, "signer(address,bytes32)(bytes12,address)",
+                                                    self.address, signer.id, "--json"))
+            if int(config, 16) == 0 and authenticator.lower() == LEAN_SPHINCS.lower():
                 return signer
         sys.exit("the active signer does not match the saved keys")
 
@@ -155,15 +164,16 @@ class Account:
                                                       word(priority_fee, max_fee), signature)
 
         user_op_hash = call(self.entry_point, "getUserOpHash(%s)(bytes32)" % OP, packed("0x"))
-        digest, prefix = user_op_hash, b"\x00"
+        digest, prefix = user_op_hash, b""
         if update:
             # The counterfactual proxy starts with the initial signer and update nonce zero.
             epoch = "0" if deploy else call(self.address, "updateNonce()(uint256)").split()[0]
             digest = call(self.implementation,
-                          "validationUpdateHash(address,uint256,(address,bytes),bytes32,bytes)(bytes32)",
-                          self.address, epoch, signer.record, user_op_hash, "0x" + update.hex())
-            prefix = b"BL01" + len(update).to_bytes(4, "big") + update
-        fields["signature"] = "0x" + (prefix + signer.sign(digest)).hex()
+                          "validationUpdateHash(address,uint256,bytes32,address,bytes32,bytes)(bytes32)",
+                          self.address, epoch, signer.id, LEAN_SPHINCS, user_op_hash, "0x" + update.hex())
+            prefix = bytes(20) + b"BL01" + len(update).to_bytes(4, "big") + update + bytes.fromhex(signer.id[2:])
+        auth = bytes.fromhex(LEAN_SPHINCS[2:]) + signer.pk + signer.sign(digest)
+        fields["signature"] = "0x" + (prefix + auth).hex()
         return user_op_hash, packed(fields["signature"]), fields
 
 
@@ -227,9 +237,11 @@ def main():
     print("EntryPoint %s, bundler: %s" % (account.entry_point, "yes" if BUNDLER else "no"))
 
     current = account.active_signer()
-    # Check the signer on this chain before funding the predicted address.
+    # Check the IDs derived from both public keys before funding the predicted address.
     check = "checkSigner((address,bytes))(bytes32)"
-    layout = call(account.implementation, check, account.initial.record)
+    for signer in (account.initial, account.next):
+        if call(account.implementation, check, signer.record).lower() != signer.id:
+            sys.exit("unexpected leanSPHINCS key ID")
     target = os.environ.get("FIRST_WALLET")
     if target:
         if current is not None:
@@ -237,8 +249,10 @@ def main():
         target = cast("to-check-sum-address", target)
         if target.lower() == account.implementation.lower():
             sys.exit("the factory already installs this wallet by default")
-        if call(target, check, account.initial.record) != layout:
-            sys.exit("incompatible signer storage")
+        if call(target, "implementation()(address)").lower() != target.lower():
+            sys.exit("FIRST_WALLET must be a direct implementation")
+        if call(target, "keystore()(address)").lower() != account.keystore.lower():
+            sys.exit("FIRST_WALLET uses a different Keystore")
 
     balance = int(cast("balance", account.address, "--rpc-url", RPC))
     if balance < 2 * 10**15:
@@ -252,6 +266,8 @@ def main():
         installed = cast("implementation", account.address, "--rpc-url", RPC)
         if installed.lower() != target.lower():
             sys.exit("unexpected ERC-1967 implementation after deployment")
+        if account.registered_signer() is not account.initial:
+            sys.exit("migration changed the initial key")
         print("installed %s at %s" % (target, account.address))
         return
 

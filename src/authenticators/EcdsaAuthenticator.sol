@@ -2,16 +2,13 @@
 pragma solidity ^0.8.28;
 
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
-import {FrameAuthenticator} from "./FrameAuthenticator.sol";
+import {InlineAuthenticator} from "./InlineAuthenticator.sol";
 
 /// @title EcdsaAuthenticator
 /// @notice The key is a 20-byte Ethereum address. ERC-4337 uses `r || s || v` with v = 27 or 28
-///         over the unprefixed hash. The Frames proof verifier uses `v || r || s` with v = 0 or 1.
-contract EcdsaAuthenticator is FrameAuthenticator {
-    /// @dev The protocol verifier address in the EIP-8141 draft.
-    address private constant SECP256K1_FRAME_VERIFIER = address(0x81a1);
-
-    constructor(address frameHelper_) FrameAuthenticator(frameHelper_, 20) {}
+///         over the unprefixed hash.
+contract EcdsaAuthenticator is InlineAuthenticator {
+    constructor() InlineAuthenticator(20) {}
 
     function isKey(bytes calldata key) public pure returns (bool) {
         // forge-lint: disable-next-line(unsafe-typecast): the key is 20 bytes
@@ -29,10 +26,5 @@ contract EcdsaAuthenticator is FrameAuthenticator {
     function keyId(bytes calldata key) public pure override returns (bytes32) {
         // forge-lint: disable-next-line(unsafe-typecast): isKey checks the exact length.
         return isKey(key) ? bytes32(uint256(uint160(bytes20(key)))) : bytes32(0);
-    }
-
-    function _authenticate(bytes32 hash, bytes calldata key) internal view override returns (bytes32 id) {
-        id = keyId(key);
-        if (id != 0 && !_hasClaim(SECP256K1_FRAME_VERIFIER, abi.encodePacked(hex"2020", id, hash))) return 0;
     }
 }

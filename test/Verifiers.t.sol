@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {IPortableAccount} from "../src/interfaces/IPortableAccount.sol";
+import {LeanAccount4337} from "../src/LeanAccount4337.sol";
+import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
 import {IERC7913SignatureVerifier} from "@openzeppelin/contracts/interfaces/IERC7913.sol";
 import {ILeanSphincs} from "lean-sphincs/ILeanSphincs.sol";
 import {LeanSphincs} from "lean-sphincs/LeanSphincs.sol";
-import {SignerValidation} from "../src/libraries/SignerValidation.sol";
 import {LeanSphincsAuthenticator} from "../src/authenticators/LeanSphincsAuthenticator.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
@@ -30,19 +30,33 @@ contract VerifiersTest is Setup {
         assertEq(data.length, 6812);
         assertEq(leanSphincsAuthenticator.authenticate(hash, data), keccak256(key));
         assertEq(leanSphincsAuthenticator.authenticate(0, data), 0);
+        assertEq(leanSphincsAuthenticator.authenticate(hash, key), 0);
+        assertEq(leanSphincsAuthenticator.authenticateTransaction(key), 0);
         assertEq(leanSphincsAuthenticator.authenticateTransaction(data), 0);
         assertEq(leanSphincsAuthenticator.authenticate(hash, bytes.concat(data, hex"00")), 0);
     }
 
-    function test_emptyKeyCannotSupplyItsOwnIdentityInTheProof() public view {
+    function test_emptyKeyCannotSupplyItsOwnIdentityInTheProof() public {
         bytes32 hash = keccak256("estimate");
         bytes32 id = bytes32(uint256(uint160(alice)));
         bytes memory data = bytes.concat(abi.encodePacked(alice), _ecdsa(aliceKey, hash));
         assertEq(ecdsaAuthenticator.authenticate(hash, data), id);
-        assertFalse(SignerValidation.verify(_signer(ecdsaAuthenticator, ""), id, hash, data));
+        LeanAccount4337 account = _create(_signer(ecdsaAuthenticator, abi.encodePacked(alice)));
+        vm.prank(address(account));
+        vm.expectPartialRevert(LeanAccount4337.InvalidKey.selector);
+        account.setSigner4337(id, _signer(ecdsaAuthenticator, ""), data);
     }
 
     // ------------------------------------------------------------------ ECDSA
+
+    function test_ecdsa_requiresAnInlineSignatureAndNonzeroHash() public view {
+        bytes32 hash = keccak256("message");
+        bytes memory key = abi.encodePacked(alice);
+        assertEq(ecdsaAuthenticator.authenticate(hash, key), 0);
+        assertEq(ecdsaAuthenticator.authenticate(0, bytes.concat(key, _ecdsa(aliceKey, 0))), 0);
+        assertEq(ecdsaAuthenticator.authenticateTransaction(key), 0);
+        assertEq(ecdsaAuthenticator.authenticateTransaction(bytes.concat(key, _ecdsa(aliceKey, hash))), 0);
+    }
 
     function test_ecdsa_isKey() public view {
         assertTrue(ecdsaAuthenticator.isKey(abi.encodePacked(alice)));
@@ -214,9 +228,9 @@ contract VerifiersTest is Setup {
     function test_leanSphincs_needsItsVerifier() public {
         assertEq(address(leanSphincsAuthenticator.leanSphincs()), address(leanSphincs));
         vm.expectRevert(LeanSphincsAuthenticator.NoLeanSphincs.selector);
-        new LeanSphincsAuthenticator(ILeanSphincs(makeAddr("nothing")), leanSphincsProof, frameHelper);
+        new LeanSphincsAuthenticator(ILeanSphincs(makeAddr("nothing")));
         vm.expectRevert(LeanSphincsAuthenticator.NoLeanSphincs.selector);
-        new LeanSphincsAuthenticator(ILeanSphincs(address(ecdsaAuthenticator)), leanSphincsProof, frameHelper);
+        new LeanSphincsAuthenticator(ILeanSphincs(address(ecdsaAuthenticator)));
     }
 
     // ------------------------------------------------------------------ the code
@@ -274,13 +288,15 @@ contract VerifiersTest is Setup {
             0xfe,
             0xff
         ];
-        address[4] memory contracts = [
+        address[5] memory contracts = [
             address(implementation),
             address(ecdsaAuthenticator),
             address(leanSphincsAuthenticator),
-            address(leanSphincs)
+            address(leanSphincs),
+            address(keystore)
         ];
-        string[4] memory names = ["LeanAccount", "EcdsaAuthenticator", "LeanSphincsAuthenticator", "LeanSphincs"];
+        string[5] memory names =
+            ["LeanAccount4337", "EcdsaAuthenticator", "LeanSphincsAuthenticator", "LeanSphincs", "Keystore"];
         for (uint256 c = 0; c < contracts.length; c++) {
             uint256[256] memory count = _instructions(contracts[c]);
             for (uint256 i = 0; i < forbidden.length; i++) {
@@ -289,8 +305,8 @@ contract VerifiersTest is Setup {
                 if (c == 0 && (forbidden[i] == 0xf4 || forbidden[i] == 0x5c || forbidden[i] == 0x5d)) continue;
                 assertEq(count[forbidden[i]], 0, string.concat(names[c], ": instruction ", vm.toString(forbidden[i])));
             }
-            // SLOAD, SSTORE: the account's own signer, and nowhere else
-            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the account keeps its signer");
+            // Persistent state only for wallet upgrades and the external Keystore.
+            if (c == 0 || c == 4) assertGt(count[0x54] * count[0x55], 0, names[c]);
             else assertEq(count[0x54] + count[0x55], 0, string.concat(names[c], ": storage"));
         }
         uint256[256] memory inLeanSphincs = _instructions(address(leanSphincs));
@@ -302,10 +318,10 @@ contract VerifiersTest is Setup {
         assertGt(inLeanSphincs[0x20], 0, "KECCAK256");
     }
 
-    /// Persistent account state belongs to the proxy.
+    /// The factory owns no accounts or keys.
     function test_theFactoryReadsAndWritesNoPersistentStorage() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        IPortableAccount.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         vm.startPrank(address(entryPoint.senderCreator()));
         vm.record();
         for (uint256 i; i < 2; ++i) {

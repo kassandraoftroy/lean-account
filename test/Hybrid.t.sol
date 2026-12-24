@@ -5,7 +5,8 @@ import {SIG_VALIDATION_FAILED, SIG_VALIDATION_SUCCESS} from "account-abstraction
 import {EcdsaAuthenticator} from "../src/authenticators/EcdsaAuthenticator.sol";
 import {HybridAuthenticator} from "../src/authenticators/HybridAuthenticator.sol";
 import {LeanSphincsAuthenticator} from "../src/authenticators/LeanSphincsAuthenticator.sol";
-import {LeanAccount} from "../src/LeanAccount.sol";
+import {LeanAccount4337} from "../src/LeanAccount4337.sol";
+import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
 import {IAuthenticator} from "../src/interfaces/IAuthenticator.sol";
 import {FrameSetup} from "./frame/FrameSetup.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
@@ -17,7 +18,7 @@ contract HybridTest is FrameSetup {
 
     function setUp() public override {
         super.setUp();
-        hybrid = new HybridAuthenticator(ecdsaAuthenticator, leanSphincsAuthenticator);
+        hybrid = new HybridAuthenticator(frameEcdsa, framePq);
     }
 
     function test_requiresTwoDistinctDeployedAuthenticators() public {
@@ -54,46 +55,49 @@ contract HybridTest is FrameSetup {
         assertEq(hybrid.authenticate(hash, bytes.concat(aliceBytes, publicKey, DUMMY_ECDSA_SIG, proof)), bytes32(0));
     }
 
-    function test_oneSignerRequiresBothFactorsOnBothTransports() public {
+    function test_bothFactorsAreRequiredInlineAndWithClaims() public {
         LeanSphincsSigner.Key memory pq = _key("hybrid");
         bytes memory key = bytes.concat(aliceBytes, _publicKey(pq));
-        LeanAccount account = _createAs(_signer(hybrid, key), address(frameCode));
+        IPortableAccountCore.Signer memory initial = _signer(hybrid, key);
+        LeanAccount4337 account = _create(initial);
+        _assertSigner(account, initial);
 
         bytes32 hash = keccak256("user operation");
         bytes memory proof = bytes.concat(_ecdsa(aliceKey, hash), pq.sign(hash, 0));
         assertEq(hybrid.authenticate(hash, bytes.concat(_flipped(key, 0, 0), proof)), bytes32(0));
         assertEq(hybrid.authenticate(hash, bytes.concat(_flipped(key, 20, 0), proof)), bytes32(0));
-        assertEq(_validate(account, hash, _pack(_flipped(proof, 0, 0))), SIG_VALIDATION_FAILED);
-        assertEq(_validate(account, hash, _pack(_flipped(proof, proof.length - 1, 0))), SIG_VALIDATION_FAILED);
-        assertEq(_validate(account, hash, _pack(bytes.concat(proof, hex"00"))), SIG_VALIDATION_FAILED);
-        assertEq(_validate(account, hash, _pack(proof)), SIG_VALIDATION_SUCCESS);
+        assertEq(_validate(account, hash, _auth(initial, _flipped(proof, 0, 0))), SIG_VALIDATION_FAILED);
+        assertEq(_validate(account, hash, _auth(initial, _flipped(proof, proof.length - 1, 0))), SIG_VALIDATION_FAILED);
+        assertEq(_validate(account, hash, _auth(initial, bytes.concat(proof, hex"00"))), SIG_VALIDATION_FAILED);
+        assertEq(_validate(account, hash, _auth(initial, proof)), SIG_VALIDATION_SUCCESS);
 
         address sender = address(account);
-        bytes memory missing = _missing(address(hybrid), keccak256(key));
         _proveEcdsa(aliceKey, 0, _begin(sender));
-        _verifyReverts(sender, APPROVE_EXECUTION_AND_PAYMENT, missing);
+        assertEq(_transactionSigner(sender, initial), bytes32(0));
         bytes32 digest = _begin(sender);
         _proveLeanSphincs(pq, 0, digest);
-        _verifyReverts(sender, APPROVE_EXECUTION_AND_PAYMENT, missing);
+        assertEq(_transactionSigner(sender, initial), bytes32(0));
         _proveEcdsa(aliceKey, 0, digest);
         assertEq(hybrid.authenticate(0, key), bytes32(0), "zero cannot alias a transaction claim");
         vm.mockCall(
-            address(ecdsaAuthenticator),
+            address(frameEcdsa),
             abi.encodeCall(IAuthenticator.authenticateTransaction, (aliceBytes)),
             abi.encode(keccak256("another signer"))
         );
-        _verifyReverts(sender, APPROVE_EXECUTION_AND_PAYMENT, missing);
+        assertEq(_transactionSigner(sender, initial), bytes32(0));
         vm.clearMockedCalls();
-        _verify(sender, APPROVE_EXECUTION_AND_PAYMENT);
-        assertTrue(model.senderApproved());
+        assertEq(_transactionSigner(sender, initial), keccak256(key));
 
         digest = account.messageHash(hash);
         _begin(sender);
         bytes memory second = pq.sign(digest, 0);
-        assertEq(account.isValidSignature(hash, bytes.concat(_ecdsa(aliceKey, digest), second)), bytes4(0x1626ba7e));
+        assertEq(
+            account.isValidSignature(hash, _auth(initial, bytes.concat(_ecdsa(aliceKey, digest), second))),
+            bytes4(0x1626ba7e)
+        );
         _proveEcdsa(aliceKey, digest, digest);
-        assertEq(account.isValidSignature(hash, hex"01"), bytes4(0xffffffff));
-        model.proofFrame40(leanSphincsProof, _publicKey(pq), digest, 0, second);
-        assertEq(account.isValidSignature(hash, hex"01"), bytes4(0x1626ba7e));
+        assertEq(account.isValidSignature(hash, _auth(initial)), bytes4(0xffffffff));
+        model.proofFrame40(LEAN_SPHINCS_VERIFIER, _publicKey(pq), digest, 0, second);
+        assertEq(account.isValidSignature(hash, _auth(initial)), bytes4(0x1626ba7e));
     }
 }

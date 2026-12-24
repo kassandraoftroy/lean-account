@@ -39,7 +39,7 @@ contract HybridAuthenticator is IAuthenticator, IKeyId {
         return _both(key, ecdsa.authenticateTransaction(key[:20]), leanSphincs.authenticateTransaction(key[20:]));
     }
 
-    /// @dev Key alone selects two proof frames. Inline data must contain both complete proofs.
+    /// @dev Key alone requires both authenticators to support claims. Inline data needs both proofs.
     function authenticate(bytes32 hash, bytes calldata data) external view returns (bytes32) {
         if (hash == 0) return 0;
         if (data.length == KEY_LENGTH) {

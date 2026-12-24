@@ -10,16 +10,18 @@ import {IERC7821} from "@openzeppelin/contracts/interfaces/draft-IERC7821.sol";
 
 import {Deploy, ENTRY_POINT_V09} from "../../script/Deploy.s.sol";
 import {IAuthenticator} from "../../src/interfaces/IAuthenticator.sol";
-import {LeanAccount} from "../../src/LeanAccount.sol";
-import {IPortableAccount} from "../../src/interfaces/IPortableAccount.sol";
-import {LeanAccountFactory} from "../../src/LeanAccountFactory.sol";
+import {Keystore} from "../../src/Keystore.sol";
+import {IKeystore} from "../../src/interfaces/IKeystore.sol";
+import {IKeyId} from "../../src/interfaces/IKeyId.sol";
+import {LeanAccount4337} from "../../src/LeanAccount4337.sol";
+import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
+import {UniversalAccountFactory} from "../../src/UniversalAccountFactory.sol";
 import {DefaultAuthenticators} from "../../src/libraries/DefaultAuthenticators.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {ILeanSphincs} from "lean-sphincs/ILeanSphincs.sol";
 import {LeanSphincs} from "lean-sphincs/LeanSphincs.sol";
 import {EcdsaAuthenticator} from "../../src/authenticators/EcdsaAuthenticator.sol";
 import {LeanSphincsAuthenticator} from "../../src/authenticators/LeanSphincsAuthenticator.sol";
-import {FrameCode} from "../../src/libraries/FrameCode.sol";
 import {LeanSphincsSigner} from "./LeanSphincsSigner.sol";
 
 contract Counter {
@@ -45,19 +47,13 @@ abstract contract Setup is Test {
     bytes constant DUMMY_ECDSA_SIG = hex"fffffffffffffffffffffffffffffff000000000000000000000000000000000"
         hex"7aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1c";
 
-    /// `SECP256K1_VERIFIER` of EIP-8141 (a provisional assignment there).
-    address constant SECP256K1_VERIFIER = address(0x81a1);
-
     EntryPoint entryPoint;
     ILeanSphincs leanSphincs;
-    /// yul/LeanSphincsProof.yul: leanSphincs as the verifier of a PROOF frame.
-    address leanSphincsProof;
-    address internal frameHelper;
-    address internal authenticatorHelper;
     LeanSphincsAuthenticator leanSphincsAuthenticator;
     EcdsaAuthenticator ecdsaAuthenticator;
-    LeanAccount implementation;
-    LeanAccountFactory factory;
+    IKeystore keystore;
+    LeanAccount4337 implementation;
+    UniversalAccountFactory factory;
     Counter counter;
 
     address bundler = makeAddr("bundler");
@@ -69,18 +65,16 @@ abstract contract Setup is Test {
     uint256 aliceKey;
 
     function setUp() public virtual {
-        authenticatorHelper = new Deploy().deployVerifiers();
-        frameHelper = _deploy(FrameCode.FRAME_HELPER);
+        new Deploy().deployVerifiers();
         vm.setNonce(ENTRY_POINT_V09, 1);
         deployCodeTo("EntryPoint.sol:EntryPoint", ENTRY_POINT_V09);
         entryPoint = EntryPoint(payable(ENTRY_POINT_V09));
-        leanSphincsProof = address(0x81a3);
-        vm.etch(leanSphincsProof, _deploy(FrameCode.LEAN_SPHINCS_PROOF).code);
         ecdsaAuthenticator = EcdsaAuthenticator(address(DefaultAuthenticators.ECDSA));
         leanSphincsAuthenticator = LeanSphincsAuthenticator(address(DefaultAuthenticators.LEAN_SPHINCS));
         leanSphincs = leanSphincsAuthenticator.leanSphincs();
-        implementation = new LeanAccount(entryPoint, frameHelper);
-        factory = new LeanAccountFactory(implementation);
+        keystore = new Keystore();
+        implementation = new LeanAccount4337(entryPoint, keystore);
+        factory = new UniversalAccountFactory(implementation, DefaultAuthenticators.FRAME_HELPER);
         counter = new Counter();
         (alice, aliceKey) = makeAddrAndKey("alice");
     }
@@ -115,47 +109,77 @@ abstract contract Setup is Test {
         signature[signature.length - 1] ^= 0x01;
     }
 
-    /// Mode 0 denotes an ordinary UserOperation signature.
-    function _pack(bytes memory proof) internal pure returns (bytes memory) {
-        return bytes.concat(hex"00", proof);
+    function _auth(IPortableAccountCore.Signer memory current) internal pure returns (bytes memory) {
+        return abi.encodePacked(current.authenticator, current.key);
+    }
+
+    function _auth(IPortableAccountCore.Signer memory current, bytes memory proof)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return bytes.concat(_auth(current), proof);
     }
 
     // ------------------------------------------------------------------ accounts
 
-    function _leanSphincsSigner(bytes20 seed, bytes20 root) internal view returns (IPortableAccount.Signer memory) {
+    function _leanSphincsSigner(bytes20 seed, bytes20 root) internal view returns (IPortableAccountCore.Signer memory) {
         return _signer(leanSphincsAuthenticator, abi.encodePacked(seed, root));
     }
 
-    function _create(IPortableAccount.Signer memory initial) internal returns (LeanAccount account) {
+    function _create(IPortableAccountCore.Signer memory initial) internal returns (LeanAccount4337 account) {
         return _createAs(initial, address(implementation));
     }
 
     /// A live account fixture, independent of the factory deployment path.
-    function _createAs(IPortableAccount.Signer memory initial, address target) internal returns (LeanAccount account) {
-        bytes memory init = abi.encodeCall(LeanAccount.initialize4337, (initial));
-        account = LeanAccount(payable(address(new ERC1967Proxy(target, init))));
+    function _createAs(IPortableAccountCore.Signer memory initial, address target)
+        internal
+        returns (LeanAccount4337 account)
+    {
+        bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
+        account = LeanAccount4337(payable(address(new ERC1967Proxy(target, init))));
         vm.deal(address(account), 10 ether);
     }
 
     /// Alice’s account uses one leanSPHINCS key.
-    function _aliceAccount(LeanSphincsSigner.Key memory key) internal returns (LeanAccount) {
+    function _aliceAccount(LeanSphincsSigner.Key memory key) internal returns (LeanAccount4337) {
         return _create(_leanSphincsSigner(key.pkSeed, key.pkRoot));
     }
 
-    function _signer(IAuthenticator verifier, bytes memory key) internal pure returns (IPortableAccount.Signer memory) {
-        return IPortableAccount.Signer({authenticator: verifier, key: key});
+    function _signer(IAuthenticator verifier, bytes memory key)
+        internal
+        pure
+        returns (IPortableAccountCore.Signer memory)
+    {
+        return IPortableAccountCore.Signer({authenticator: verifier, key: key});
     }
 
-    function _assertSigner(LeanAccount account, IPortableAccount.Signer memory expected) internal view {
-        IPortableAccount.Signer memory current = account.signer();
-        assertEq(address(current.authenticator), address(expected.authenticator), "verifier");
-        assertEq(current.key, expected.key, "key");
+    function _assertSigner(LeanAccount4337 account, IPortableAccountCore.Signer memory expected) internal view {
+        (uint256 all, uint256 full) = keystore.signerCount(address(account));
+        assertEq(all, 1, "row count");
+        assertEq(full, 1, "full key count");
+        bytes32 id = IKeyId(address(expected.authenticator)).keyId(expected.key);
+        (bytes12 config, address authenticator) = keystore.signer(address(account), id);
+        assertEq(authenticator, address(expected.authenticator), "authenticator");
+        assertEq(config, bytes12(0), "config");
+    }
+
+    function _migrationSetup(bytes32 id, bytes memory setup) internal pure returns (bytes memory) {
+        bytes32[] memory ids = new bytes32[](1);
+        ids[0] = id;
+        return abi.encode(ids, setup);
+    }
+
+    function _assertNoSigner(address account) internal view {
+        (uint256 all, uint256 full) = keystore.signerCount(account);
+        assertEq(all, 0);
+        assertEq(full, 0);
     }
 
     // ------------------------------------------------------------------ user operations
 
     /// The account signature covers both the factory call and first action.
-    function _deployOp(IPortableAccount.Signer memory initial, uint256 index, bytes memory callData)
+    function _deployOp(IPortableAccountCore.Signer memory initial, uint256 index, bytes memory callData)
         internal
         view
         returns (PackedUserOperation memory op)
@@ -195,16 +219,21 @@ abstract contract Setup is Test {
     }
 
     /// A user operation by which the account calls itself.
-    function _selfOp(LeanAccount account, bytes memory call) internal view returns (PackedUserOperation memory) {
+    function _selfOp(LeanAccount4337 account, bytes memory call) internal view returns (PackedUserOperation memory) {
         return _op(address(account), "", _singleCall(address(account), 0, call));
     }
 
-    function _pay(LeanAccount account, uint256 amount) internal view returns (PackedUserOperation memory) {
+    function _pay(LeanAccount4337 account, uint256 amount) internal view returns (PackedUserOperation memory) {
         return _op(address(account), "", _singleCall(recipient, amount, ""));
     }
 
-    function _updateSignature(bytes memory update, bytes memory signatures) internal pure returns (bytes memory) {
-        return abi.encodePacked(bytes4("BL01"), uint32(update.length), update, signatures);
+    function _updateSignature(bytes memory update, IPortableAccountCore.Signer memory current, bytes memory proof)
+        internal
+        view
+        returns (bytes memory)
+    {
+        bytes32 id = IKeyId(address(current.authenticator)).keyId(current.key);
+        return abi.encodePacked(address(0), bytes4("BL01"), uint32(update.length), update, id, _auth(current, proof));
     }
 
     /// Check the operation result separately from the outer bundle's success.
@@ -259,7 +288,7 @@ abstract contract Setup is Test {
 
     /// validateUserOp as the EntryPoint calls it, on a user operation that has only a sender and a signature:
     /// the account reads nothing else of it.
-    function _validate(LeanAccount account, bytes32 userOpHash, bytes memory signature)
+    function _validate(LeanAccount4337 account, bytes32 userOpHash, bytes memory signature)
         internal
         returns (uint256 validationData)
     {

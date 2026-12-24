@@ -6,48 +6,22 @@ import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {LowLevelCall} from "@openzeppelin/contracts/utils/LowLevelCall.sol";
-import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
-import {IPortableAccount} from "../../src/interfaces/IPortableAccount.sol";
-import {SIGNER_STORAGE} from "../../src/LeanAccount.sol";
-import {SignerValidation} from "../../src/libraries/SignerValidation.sol";
+import {StorageSlot} from "@openzeppelin/contracts/utils/StorageSlot.sol";
+import {IKeystore} from "../../src/interfaces/IKeystore.sol";
 
-/// Test destination with its own payment method and raw signatures. It reads the
-/// inherited signer immediately and never changes implementations during validation.
+/// A different implementation can authenticate immediately with the same Keystore.
 contract PaymentWallet is IAccount {
-    struct State {
-        IPortableAccount.Signer signer;
-        uint256 updateNonce;
-        bytes32 keyId;
-    }
-
     address private immutable ENTRY_POINT;
+    IKeystore public immutable keystore;
+    address public immutable implementation = address(this);
 
-    constructor(IEntryPoint entryPoint) {
+    constructor(IEntryPoint entryPoint, IKeystore store) {
         ENTRY_POINT = address(entryPoint);
-    }
-
-    function _state() private pure returns (State storage state) {
-        bytes32 slot = SIGNER_STORAGE;
-        assembly ("memory-safe") {
-            state.slot := slot
-        }
-    }
-
-    function signer() public view returns (IPortableAccount.Signer memory) {
-        return _state().signer;
+        keystore = store;
     }
 
     function updateNonce() external view returns (uint256) {
-        return _state().updateNonce;
-    }
-
-    function implementation() external view returns (address) {
-        return ERC1967Utils.getImplementation();
-    }
-
-    function checkSigner(IPortableAccount.Signer calldata current) external view returns (bytes32) {
-        require(SignerValidation.keyId(current) != 0);
-        return SIGNER_STORAGE;
+        return StorageSlot.getUint256Slot(keccak256("leanaccount.storage.UpdateNonce")).value;
     }
 
     function supportsExecution4337(address caller, bytes4 selector) external view returns (bool) {
@@ -59,7 +33,8 @@ contract PaymentWallet is IAccount {
         returns (uint256)
     {
         require(msg.sender == ENTRY_POINT);
-        if (!SignerValidation.verify(signer(), _state().keyId, hash, op.signature)) return 1;
+        (bytes32 id, bytes12 config) = keystore.authenticate(address(this), hash, op.signature);
+        if (id == 0 || config != 0) return 1;
         if (missingFunds != 0) LowLevelCall.callNoReturn(msg.sender, missingFunds, "");
         return 0;
     }
@@ -69,9 +44,16 @@ contract PaymentWallet is IAccount {
         Address.sendValue(recipient, amount);
     }
 
-    /// Used to check that a migration cannot implicitly rotate the signer during setup.
-    function clearSignerDuringSetup() external {
+    /// Change the authenticator while retaining the ID and both row counts.
+    function replaceAuthenticatorDuringSetup(bytes32 id) external {
         require(msg.sender == address(this));
-        delete _state().signer;
+        (bytes12 config,) = keystore.signer(address(this), id);
+        keystore.removeSigner(id);
+        keystore.addSigner(id, config, address(this));
+    }
+
+    function addSignerDuringSetup() external {
+        require(msg.sender == address(this));
+        keystore.addSigner(keccak256("extra"), 0, address(this));
     }
 }

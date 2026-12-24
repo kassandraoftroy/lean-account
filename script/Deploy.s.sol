@@ -2,56 +2,59 @@
 pragma solidity ^0.8.28;
 
 import {console} from "forge-std/console.sol";
-import {LeanAccount} from "../src/LeanAccount.sol";
-import {LeanAccountFactory} from "../src/LeanAccountFactory.sol";
+import {Keystore} from "../src/Keystore.sol";
+import {LeanAccount4337} from "../src/LeanAccount4337.sol";
+import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
 import {DefaultAuthenticators} from "../src/libraries/DefaultAuthenticators.sol";
 import {FrameCode} from "../src/libraries/FrameCode.sol";
-import {EcdsaAuthenticator} from "../src/authenticators/EcdsaAuthenticator.sol";
 import {HybridAuthenticator} from "../src/authenticators/HybridAuthenticator.sol";
-import {LeanSphincsAuthenticator} from "../src/authenticators/LeanSphincsAuthenticator.sol";
+import {FrameEcdsaAuthenticator, FrameLeanSphincsAuthenticator} from "../src/authenticators/FrameAuthenticators.sol";
 import {DeterministicDeploy} from "./DeterministicDeploy.sol";
 
 address constant ENTRY_POINT_V09 = 0x433709009B8330FDa32311DF1C2AFA402eD8D009;
 
-/// Deploys or reuses the same contracts whether or not Frames and EntryPoint v0.9 are available.
-///
-///     forge script script/Deploy.s.sol --rpc-url $RPC_URL --broadcast --private-key $KEY
+/// @notice Deploy or reuse the same universal factory and authenticators across chains.
 contract Deploy is DeterministicDeploy {
     /// Also callable on its own with --sig "deployVerifiers()".
-    function deployVerifiers() public returns (address frameHelper) {
+    function deployVerifiers() public returns (address helper) {
         bytes memory initCode = vm.parseBytes(vm.readFile("lib/lean-sphincs/evm/bytecode/leansphincs_initcode.hex"));
         vm.startBroadcast();
-        frameHelper = _create2(FrameCode.FRAME_HELPER);
-        address ecdsa = _create2(abi.encodePacked(type(EcdsaAuthenticator).creationCode, abi.encode(frameHelper)));
-        address sphincs = _create2(initCode);
-        address adapter = _create2(
+        address verifier = _create2(initCode);
+        helper = _create2(FrameCode.FRAME_HELPER);
+        address ecdsa = _create2(abi.encodePacked(type(FrameEcdsaAuthenticator).creationCode, abi.encode(helper)));
+        address pq = _create2(
             abi.encodePacked(
-                type(LeanSphincsAuthenticator).creationCode, abi.encode(sphincs, address(0x81a3), frameHelper)
+                type(FrameLeanSphincsAuthenticator).creationCode, abi.encode(verifier, address(0x81a3), helper)
             )
         );
-        address hybrid = _create2(abi.encodePacked(type(HybridAuthenticator).creationCode, abi.encode(ecdsa, adapter)));
+        address hybrid = _create2(abi.encodePacked(type(HybridAuthenticator).creationCode, abi.encode(ecdsa, pq)));
         vm.stopBroadcast();
-        require(ecdsa == address(DefaultAuthenticators.ECDSA), "unexpected EcdsaAuthenticator address");
-        require(sphincs == DefaultAuthenticators.LEAN_SPHINCS_EVM, "unexpected LeanSphincs address");
-        require(adapter == address(DefaultAuthenticators.LEAN_SPHINCS), "unexpected LeanSphincsAuthenticator address");
-        require(hybrid == address(DefaultAuthenticators.HYBRID), "unexpected HybridAuthenticator address");
+        require(verifier == DefaultAuthenticators.LEAN_SPHINCS_EVM, "unexpected verifier address");
+        require(helper == DefaultAuthenticators.FRAME_HELPER, "unexpected helper address");
+        require(ecdsa == address(DefaultAuthenticators.ECDSA), "unexpected ECDSA authenticator");
+        require(pq == address(DefaultAuthenticators.LEAN_SPHINCS), "unexpected PQ authenticator");
+        require(hybrid == address(DefaultAuthenticators.HYBRID), "unexpected hybrid authenticator");
         DefaultAuthenticators.checkCode();
     }
 
-    function run() external returns (address factory, address frameHelper, address wallet) {
-        frameHelper = deployVerifiers();
+    function run() external returns (address factory, address wallet) {
+        address helper = deployVerifiers();
         vm.startBroadcast();
-        wallet = _create2(abi.encodePacked(type(LeanAccount).creationCode, abi.encode(ENTRY_POINT_V09, frameHelper)));
-        factory = _create2(abi.encodePacked(type(LeanAccountFactory).creationCode, abi.encode(wallet)));
+        // Pin the reference Keystore until the draft assigns a canonical address.
+        address store = _create2(type(Keystore).creationCode);
+        require(store.codehash == keccak256(type(Keystore).runtimeCode), "unexpected Keystore code");
+        wallet = _create2(abi.encodePacked(type(LeanAccount4337).creationCode, abi.encode(ENTRY_POINT_V09, store)));
+        factory = _create2(abi.encodePacked(type(UniversalAccountFactory).creationCode, abi.encode(wallet, helper)));
         vm.stopBroadcast();
 
-        console.log("EntryPoint         ", ENTRY_POINT_V09);
-        console.log("LeanSphincs        ", DefaultAuthenticators.LEAN_SPHINCS_EVM);
-        console.log("LeanSphincsAuthenticator", address(DefaultAuthenticators.LEAN_SPHINCS));
-        console.log("EcdsaAuthenticator      ", address(DefaultAuthenticators.ECDSA));
-        console.log("HybridAuthenticator     ", address(DefaultAuthenticators.HYBRID));
-        console.log("FrameHelper        ", frameHelper);
-        console.log("LeanAccount        ", wallet);
-        console.log("LeanAccountFactory ", factory);
+        console.log("EntryPoint                   ", ENTRY_POINT_V09);
+        console.log("Keystore                     ", store);
+        console.log("LeanAccount4337              ", wallet);
+        console.log("LeanSphincs                  ", DefaultAuthenticators.LEAN_SPHINCS_EVM);
+        console.log("FrameHelper                  ", helper);
+        console.log("FrameEcdsaAuthenticator      ", address(DefaultAuthenticators.ECDSA));
+        console.log("FrameLeanSphincsAuthenticator", address(DefaultAuthenticators.LEAN_SPHINCS));
+        console.log("HybridAuthenticator          ", address(DefaultAuthenticators.HYBRID));
+        console.log("UniversalAccountFactory      ", factory);
     }
 }

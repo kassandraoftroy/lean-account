@@ -1,70 +1,147 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {LeanAccount} from "../../src/LeanAccount.sol";
-import {LeanAccountFactory} from "../../src/LeanAccountFactory.sol";
-import {IPortableAccount} from "../../src/interfaces/IPortableAccount.sol";
+import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
+import {LeanAccount4337} from "../../src/LeanAccount4337.sol";
+import {UniversalAccountFactory} from "../../src/UniversalAccountFactory.sol";
+import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
-import {ModeledFrameHelper} from "./FrameModel.sol";
+import {FrameModel} from "./FrameModel.sol";
 import {FrameSetup} from "./FrameSetup.sol";
 
-contract FrameFactoryTest is FrameSetup {
-    function _modelInstructions() private {
-        vm.etch(implementation.frameHelper(), address(new ModeledFrameHelper(model)).code);
+/// Foundry does not deposit the EIP-7851 indicator on return from initcode. Model just that
+/// step after running the real CREATE2 and constructor, before the factory checks the result.
+contract DepositModelFactory is UniversalAccountFactory {
+    FrameModel immutable model;
+
+    constructor(LeanAccount4337 wallet, address helper, FrameModel model_) UniversalAccountFactory(wallet, helper) {
+        model = model_;
     }
 
-    function test_firstFramePaymentAndSameProxyOnA4337Chain() public {
+    function _depositedCodeHash(address account) internal view override returns (bytes32) {
+        address delegate = model.pendingDelegate(account);
+        require(delegate != address(0) && account.code.length == 0, "missing or invalid pending delegation");
+        return keccak256(abi.encodePacked(hex"ef0101", delegate));
+    }
+}
+
+contract FrameFactoryTest is FrameSetup {
+    using LeanSphincsSigner for LeanSphincsSigner.Key;
+
+    function test_factoryRequiresThePinnedFrameHelper() public {
+        vm.expectRevert(UniversalAccountFactory.InvalidFrameHelper.selector);
+        new UniversalAccountFactory(implementation, recipient);
+        vm.expectRevert(UniversalAccountFactory.InvalidFrameHelper.selector);
+        new UniversalAccountFactory(implementation, address(counter));
+    }
+
+    function test_defaultOnFramesAndFirstUserOpOnAnotherChainUseTheSameAddress() public {
+        UniversalAccountFactory universal = new DepositModelFactory(implementation, frameHelper, model);
+        factory = universal;
         LeanSphincsSigner.Key memory key = _key("first payment");
-        IPortableAccount.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
-        address sender = factory.getAddress(initial, 42);
+        IPortableAccountCore.Signer memory initial = _signer(framePq, _publicKey(key));
+        address sender = universal.getAddress(initial, 42);
         vm.deal(sender, 2 ether);
         uint256 beforeDeployment = vm.snapshotState();
 
-        _modelInstructions();
         _proveLeanSphincs(key, 0, _begin(sender));
         vm.prank(FRAME_ENTRY_POINT);
-        LeanAccount account = factory.createFrameAccount(initial, 42);
-        assertEq(address(account), sender);
-        assertEq(account.implementation(), address(implementation));
-        _assertSigner(account, initial);
-        bytes32 runtimeHash = sender.codehash;
+        assertEq(universal.createDefaultAccount(initial, 42), sender);
+        assertEq(model.pendingDelegate(sender), address(0x8141));
+        assertEq(universal.creationHelper(), address(0));
+        bytes32 slot = bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1);
+        assertEq(vm.load(sender, slot), bytes32(0));
 
-        // The same transaction proof authorizes VERIFY and the first SENDER action.
-        assertFalse(model.senderApproved());
-        _verify(sender, APPROVE_EXECUTION_AND_PAYMENT);
-        assertEq(model.payer(), sender);
-        assertTrue(_senderFrame(recipient, 1 ether, ""));
-        assertEq(recipient.balance, 1 ether);
-        assertEq(sender.balance, 1 ether);
+        // Model the proposed native account consulting the Keystore for its VERIFY frame.
+        // No Solidity account is called at the default account address.
+        assertEq(_transactionSigner(sender, initial), keccak256(initial.key));
+        (uint256 all, uint256 full) = keystore.signerCount(sender);
+        assertEq(all, 1);
+        assertEq(full, 1);
+        _begin(sender);
+        assertEq(_transactionSigner(sender, initial), bytes32(0), "proof expired");
 
-        // Rewind the deployment and the modeled instructions before switching chains.
+        // Rewind both deployment and modeled instructions before switching chains.
         assertTrue(vm.revertToStateAndDelete(beforeDeployment));
-        _restoreAuthenticatorHelper();
         vm.chainId(block.chainid + 1);
         assertEq(sender.code.length, 0);
-        assertEq(factory.getAddress(initial, 42), sender);
-        vm.prank(address(entryPoint.senderCreator()));
-        account = factory.createAccount(initial, 42);
-        assertEq(address(account), sender);
-        assertEq(sender.codehash, runtimeHash);
+        _assertNoSigner(sender);
+        PackedUserOperation memory op = _deployOp(initial, 42, _singleCall(recipient, 1 ether, ""));
+        assertEq(op.sender, sender);
+        op.signature = _auth(initial, key.sign(entryPoint.getUserOpHash(op), 0));
+        _handle(op);
+        LeanAccount4337 account = LeanAccount4337(payable(sender));
+        assertGt(sender.code.length, 23);
+        assertEq(vm.load(sender, slot), bytes32(uint256(uint160(address(implementation)))));
         assertEq(account.implementation(), address(implementation));
+        assertEq(address(account.keystore()), address(keystore));
+        _assertSigner(account, initial);
+        assertEq(recipient.balance, 1 ether);
+    }
+
+    function test_defaultDeploymentCannotReplaceAnExistingProxy() public {
+        UniversalAccountFactory universal = new UniversalAccountFactory(implementation, frameHelper);
+        IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
+        vm.prank(address(entryPoint.senderCreator()));
+        LeanAccount4337 account = universal.createAccount(initial, 0);
+        address sender = address(account);
+        bytes32 runtimeHash = sender.codehash;
+        _begin(sender);
+        vm.prank(FRAME_ENTRY_POINT);
+        vm.expectRevert(UniversalAccountFactory.AlreadyDeployed.selector);
+        universal.createDefaultAccount(initial, 0);
+        assertEq(sender.codehash, runtimeHash);
+        assertEq(model.pendingDelegate(sender), address(0));
+        assertEq(universal.creationHelper(), address(0));
         _assertSigner(account, initial);
     }
 
-    function test_frameDeploymentRequiresTheFrameEntryPointAndPredictedSender() public {
-        _modelInstructions();
-        IPortableAccount.Signer memory initial = _signer(ecdsaAuthenticator, aliceBytes);
-        address sender = factory.getAddress(initial, 1);
+    function test_failedIndicatorDepositRollsBackEnrollment() public {
+        // Use the real code hash check. Foundry leaves the runtime empty.
+        UniversalAccountFactory universal = new UniversalAccountFactory(implementation, frameHelper);
+        IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
+        address sender = universal.getAddress(initial, 0);
+        _begin(sender);
+        vm.prank(FRAME_ENTRY_POINT);
+        vm.expectRevert(UniversalAccountFactory.DelegationFailed.selector);
+        universal.createDefaultAccount(initial, 0);
+        _assertNoSigner(sender);
+        assertEq(universal.creationHelper(), address(0));
+        assertEq(model.pendingDelegate(sender), address(0));
+        assertEq(sender.code.length, 0);
+    }
+
+    function test_defaultDeploymentRequiresTheFrameEntryPointAndPredictedSender() public {
+        UniversalAccountFactory universal = new UniversalAccountFactory(implementation, frameHelper);
+        IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
+        address sender = universal.getAddress(initial, 1);
         _begin(sender);
         vm.prank(address(entryPoint.senderCreator()));
-        vm.expectRevert(LeanAccountFactory.NotFrameEntryPoint.selector);
-        factory.createFrameAccount(initial, 1);
-        assertEq(sender.code.length, 0);
+        vm.expectRevert(UniversalAccountFactory.NotFrameEntryPoint.selector);
+        universal.createDefaultAccount(initial, 1);
 
-        _begin(factory.getAddress(initial, 2));
+        _begin(universal.getAddress(initial, 2));
         vm.prank(FRAME_ENTRY_POINT);
-        vm.expectPartialRevert(LeanAccountFactory.WrongFrameSender.selector);
-        factory.createFrameAccount(initial, 1);
+        vm.expectRevert(UniversalAccountFactory.WrongFrameSender.selector);
+        universal.createDefaultAccount(initial, 1);
+        _assertNoSigner(sender);
         assertEq(sender.code.length, 0);
+    }
+
+    function test_defaultDeploymentRejectsAnUnavailableOrMalformedSender() public {
+        UniversalAccountFactory universal = new UniversalAccountFactory(implementation, frameHelper);
+        IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
+        address sender = universal.getAddress(initial, 1);
+        bytes memory query = abi.encodePacked(uint8(1), uint256(2));
+        bytes[3] memory answers = [bytes(""), abi.encodePacked(sender), abi.encode(address(0))];
+        for (uint256 i; i < answers.length; ++i) {
+            vm.mockCall(frameHelper, query, answers[i]);
+            vm.prank(FRAME_ENTRY_POINT);
+            vm.expectRevert(UniversalAccountFactory.WrongFrameSender.selector);
+            universal.createDefaultAccount(initial, 1);
+        }
+        _assertNoSigner(sender);
+        assertEq(sender.code.length, 0);
+        assertEq(universal.creationHelper(), address(0));
     }
 }

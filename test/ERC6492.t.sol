@@ -4,9 +4,9 @@ pragma solidity ^0.8.28;
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {Address} from "@openzeppelin/contracts/utils/Address.sol";
-import {LeanAccount} from "../src/LeanAccount.sol";
-import {LeanAccountFactory} from "../src/LeanAccountFactory.sol";
-import {IPortableAccount as Core} from "../src/interfaces/IPortableAccount.sol";
+import {LeanAccount4337} from "../src/LeanAccount4337.sol";
+import {UniversalAccountFactory} from "../src/UniversalAccountFactory.sol";
+import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
 import {Setup} from "./utils/Setup.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 
@@ -48,20 +48,20 @@ contract ERC6492Test is Setup {
         PackedUserOperation memory op = _deployOp(initial, 0, "");
         address predicted = op.sender;
         bytes32 digest = _messageHash(predicted, HASH);
-        bytes memory proof = key.sign(digest, 0);
+        bytes memory proof = _auth(initial, key.sign(digest, 0));
         bytes memory deployment = abi.encodeCall(factory.createAccount, (initial, 0));
         bytes memory wrapped = abi.encodePacked(abi.encode(address(factory), deployment, proof), ERC6492_SUFFIX);
         ERC6492Checker checker = new ERC6492Checker();
 
         // Only SenderCreator may deploy through the ERC-4337 factory entry point.
-        vm.expectRevert(LeanAccountFactory.NotSenderCreator.selector);
+        vm.expectRevert(UniversalAccountFactory.NotSenderCreator.selector);
         checker.isValidSig(predicted, HASH, wrapped);
         assertEq(predicted.code.length, 0);
 
         vm.deal(predicted, 1 ether);
-        op.signature = _pack(key.sign(entryPoint.getUserOpHash(op), 0));
+        op.signature = _auth(initial, key.sign(entryPoint.getUserOpHash(op), 0));
         _handle(op);
-        assertEq(LeanAccount(payable(predicted)).messageHash(HASH), digest);
+        assertEq(LeanAccount4337(payable(predicted)).messageHash(HASH), digest);
         assertTrue(checker.isValidSig(predicted, HASH, wrapped));
         assertTrue(checker.isValidSig(predicted, HASH, proof));
         assertFalse(checker.isValidSig(predicted, keccak256("other message"), wrapped));
