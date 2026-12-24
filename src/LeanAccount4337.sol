@@ -158,7 +158,7 @@ contract LeanAccount4337 is IPortableAccountClassic, IAccount, ERC7821, IExecuti
 
     /// @notice EIP-7702 setup through SenderCreator, with or without a paymaster.
     ///         The EOA separately signs the initial policy. The incoming signer authorizes the UserOperation.
-    function initializeSponsored4337(Signer calldata initial, bytes calldata authorization) external {
+    function initialize7702(Signer calldata initial, bytes calldata authorization) external {
         _requireUninitialized();
         require(msg.sender == senderCreator, NotInitializer());
         require(address(this).codehash == keccak256(abi.encodePacked(hex"ef0100", IMPLEMENTATION)), NotInitializer());

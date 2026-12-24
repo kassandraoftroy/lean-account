@@ -31,7 +31,7 @@ contract SponsoredSetupTest is Setup {
         view
         returns (PackedUserOperation memory op, bytes32 digest)
     {
-        bytes memory init = abi.encodeCall(implementation.initializeSponsored4337, (signer, authorization));
+        bytes memory init = abi.encodeCall(implementation.initialize7702, (signer, authorization));
         // Compute the UserOp hash before delegation. EntryPoint v0.9 substitutes the delegate for the marker.
         op = _op(alice, abi.encodePacked(address(implementation), init), callData);
         op.accountGasLimits = bytes32((uint256(499_999) << 128) | 250_000);
@@ -72,7 +72,7 @@ contract SponsoredSetupTest is Setup {
 
         vm.prank(address(entryPoint.senderCreator()));
         vm.expectRevert(LeanAccount4337.AlreadyInitialized.selector);
-        LeanAccount4337(payable(alice)).initializeSponsored4337(signer, authorization);
+        LeanAccount4337(payable(alice)).initialize7702(signer, authorization);
     }
 
     function test_sponsorPaysForHybridSetupWithoutAnAction() public {
@@ -120,7 +120,7 @@ contract SponsoredSetupTest is Setup {
 
         vm.deal(alice, 2 ether);
         PackedUserOperation memory op = _pay(account, 1 ether);
-        bytes memory init = abi.encodeCall(account.initializeSponsored4337, (initial, _setupProof(initial)));
+        bytes memory init = abi.encodeCall(account.initialize7702, (initial, _setupProof(initial)));
         op.initCode = abi.encodePacked(bytes20(hex"7702"), init);
         op.signature = _auth(initial, key.sign(entryPoint.getUserOpHash(op), 0));
         vm.expectEmit(address(keystore));
@@ -206,10 +206,10 @@ contract SponsoredSetupTest is Setup {
         bytes memory authorization = _setupProof(signer);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         vm.expectRevert(LeanAccount4337.NotInitializer.selector);
-        LeanAccount4337(payable(alice)).initializeSponsored4337(signer, authorization);
+        LeanAccount4337(payable(alice)).initialize7702(signer, authorization);
         vm.prank(alice, alice);
         vm.expectRevert(LeanAccount4337.NotInitializer.selector);
-        LeanAccount4337(payable(alice)).initializeSponsored4337(signer, authorization);
+        LeanAccount4337(payable(alice)).initialize7702(signer, authorization);
     }
 
     function test_senderCreatorCannotInitializeAnEmptyProxy() public {
@@ -217,7 +217,7 @@ contract SponsoredSetupTest is Setup {
         IPortableAccountCore.Signer memory signer = _signer(ecdsaAuthenticator, abi.encodePacked(alice));
         vm.prank(address(entryPoint.senderCreator()));
         vm.expectRevert(LeanAccount4337.NotInitializer.selector);
-        proxy.initializeSponsored4337(signer, "");
+        proxy.initialize7702(signer, "");
     }
 
     function test_sponsoredSetupMatchesWalletTypedData() public view {

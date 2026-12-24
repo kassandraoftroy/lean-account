@@ -248,7 +248,7 @@ validation updates for the account in that transaction. See [the update tests](t
 An existing EOA can delegate directly to the implementation. Both self-funded and sponsored
 [EIP-7702 setup](test/SponsoredSetup.t.sol) use the ERC-4337 `0x7702` path. The EOA separately signs
 `sponsoredSetupHash(account, initial)` and the incoming signer authorizes the UserOperation.
-Only EntryPoint's `SenderCreator` can call `initializeSponsored4337(initial, authorization)`.
+Only EntryPoint's `SenderCreator` can call `initialize7702(initial, authorization)`.
 The paymaster is optional. The factory uses `initialize4337(initial)` only during construction.
 The original ECDSA key retains control while it can redelegate the account.
 The [sponsored setup tests](test/SponsoredSetup.t.sol) measure 7,840 bytes for hybrid setup alone

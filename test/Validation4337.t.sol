@@ -332,7 +332,7 @@ contract Validation4337Test is Setup {
         IPortableAccountCore.Signer memory initial = _owner(alice);
         bytes memory proof = _ecdsa(aliceKey, implementation.sponsoredSetupHash(alice, initial));
         vm.prank(address(entryPoint.senderCreator()));
-        account.initializeSponsored4337(initial, proof);
+        account.initialize7702(initial, proof);
         PackedUserOperation memory op = _op(alice, "", "");
         _sign(op, abi.encodePacked(address(implementation)));
         _expectRejection(0, abi.encodeWithSelector(LeanAccount4337.NotPortableAccount.selector));
