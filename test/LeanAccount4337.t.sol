@@ -158,6 +158,24 @@ contract LeanAccount4337Test is Setup {
         assertEq(entryPoint.getNonce(address(account), 0), 2);
     }
 
+    function test_entryPointNonceKeysAreIndependentOfEachOtherAndOfAccountUpdates() public {
+        IPortableAccountCore.Signer memory initial = _signer(ecdsaAuthenticator, abi.encodePacked(alice));
+        LeanAccount4337 account = _create(initial);
+        (bool hasNonceGetter,) = address(account).staticcall(abi.encodeCall(BaseAccount.getNonce, ()));
+        assertFalse(hasNonceGetter);
+
+        uint192 nonceKey = 42;
+        PackedUserOperation memory op = _pay(account, 1 ether);
+        op.nonce = entryPoint.getNonce(address(account), nonceKey);
+        op.signature = _auth(initial, _ecdsa(aliceKey, entryPoint.getUserOpHash(op)));
+        _handle(op);
+
+        assertEq(recipient.balance, 1 ether);
+        assertEq(entryPoint.getNonce(address(account), nonceKey), op.nonce + 1);
+        assertEq(entryPoint.getNonce(address(account), 0), 0);
+        assertEq(account.updateNonce(), 0);
+    }
+
     function test_erc7821OnlySupportsAtomicBatchesWithoutOpData() public {
         bytes32 withOpData = hex"01000000000078210001";
         assertTrue(implementation.supportsExecutionMode(BATCH_MODE));

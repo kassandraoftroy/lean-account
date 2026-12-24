@@ -325,7 +325,7 @@ contract VerifiersTest is Setup {
         vm.startPrank(address(entryPoint.senderCreator()));
         vm.record();
         for (uint256 i; i < 2; ++i) {
-            assertEq(address(factory.createAccount(initial, i)), factory.getAddress(initial, i));
+            assertEq(factory.createAccount(initial, i), factory.getAddress(initial, i));
         }
         vm.stopPrank();
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(factory));

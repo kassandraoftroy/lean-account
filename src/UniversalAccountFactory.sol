@@ -15,6 +15,7 @@ import {FrameCode} from "./libraries/FrameCode.sol";
 contract UniversalAccountFactory {
     LeanAccount4337 public immutable implementation;
     address private immutable SENDER_CREATOR;
+    address private constant FRAME_ENTRY_POINT = address(0xaa);
     address public constant DEFAULT_ACCOUNT = address(0x8141);
     address public immutable frameHelper;
 
@@ -23,9 +24,8 @@ contract UniversalAccountFactory {
 
     event AccountCreated(address indexed account);
 
-    error NotSenderCreator();
+    error UnauthorizedCaller();
     error InvalidFrameHelper();
-    error NotFrameEntryPoint();
     error WrongFrameSender();
     error AlreadyDeployed();
     error DelegationFailed();
@@ -43,26 +43,26 @@ contract UniversalAccountFactory {
         return Create2.computeAddress(bytes32(index), keccak256(_initCode(initial)));
     }
 
-    /// @notice EntryPoint validates the new account in the same UserOperation.
-    function createAccount(IPortableAccountCore.Signer calldata initial, uint256 index)
-        external
-        returns (LeanAccount4337)
-    {
-        require(msg.sender == SENDER_CREATOR, NotSenderCreator());
+    /// @notice SenderCreator requests an ERC-4337 proxy. The Frames entry point requests native delegation.
+    /// @dev The caller selects the route. Both use the same calldata, salt and CREATE2 initcode.
+    function createAccount(IPortableAccountCore.Signer calldata initial, uint256 index) external returns (address) {
+        bool proxy = msg.sender == SENDER_CREATOR;
+        require(proxy || msg.sender == FRAME_ENTRY_POINT, UnauthorizedCaller());
+
         bytes memory code = _initCode(initial);
         address predicted = Create2.computeAddress(bytes32(index), keccak256(code));
-        if (predicted.code.length == 0) _deploy(index, code);
-        return LeanAccount4337(payable(predicted));
+        if (proxy) {
+            if (predicted.code.length != 0) return predicted;
+            return _deploy(index, code);
+        }
+        return _deployDefaultAccount(predicted, index, code);
     }
 
-    /// @notice DEFAULT frame before the predicted sender's native VERIFY frame.
-    function createDefaultAccount(IPortableAccountCore.Signer calldata initial, uint256 index)
-        external
+    /// @dev DEFAULT frame before the predicted sender's native VERIFY frame.
+    function _deployDefaultAccount(address predicted, uint256 index, bytes memory code)
+        private
         returns (address account)
     {
-        require(msg.sender == address(0xaa), NotFrameEntryPoint());
-        bytes memory code = _initCode(initial);
-        address predicted = Create2.computeAddress(bytes32(index), keccak256(code));
         // FrameHelper operation 1 reads TXPARAM_SENDER (0x02). The protocol must subsequently
         // approve this sender for the transaction, including deployment, to be valid.
         (bool ok, bytes memory result) = frameHelper.staticcall(abi.encodePacked(uint8(1), uint256(2)));

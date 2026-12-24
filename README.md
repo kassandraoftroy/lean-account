@@ -11,17 +11,18 @@ signer list, key ID or public key cache.
 ## One factory, two deployment routes
 
 [UniversalAccountFactory](src/UniversalAccountFactory.sol) predicts **the same address** for
-an ERC-4337 proxy on one chain and a native Default Account on another. The wallet chooses
-the route at creation. Each chain keeps its own Keystore rows and nonces.
+an ERC-4337 proxy on one chain and a native Default Account on another.
+`createAccount(initial, index)` returns that address on either route. The authorized caller
+selects the route without a flag or a probe for Frames support.
 
 ```text
-              UniversalAccountFactory
-                /                  \
-          createAccount       createDefaultAccount
+          SenderCreator        Frames entry point (0xaa)
                 │                     │
-          ERC-1967 proxy        Native delegation
+ UniversalAccountFactory.createAccount(initial, index)
                 │                     │
-          LeanAccount4337       Default Account
+         ERC-1967 proxy        Native delegation
+                │                     │
+         LeanAccount4337       Default Account
                 │                     │
                 └──────────┬──────────┘
                     EIP-8571 Keystore
@@ -76,9 +77,11 @@ and their hybrid wrapper. Inline proofs work without Frames. With a key alone, t
 authenticators check `HASCLAIM` for the required proofs.
 
 For factory prediction and the rotation helpers, [IKeyId](src/interfaces/IKeyId.sol) adds
-`keyId(key)` as an enrollment check. It validates the public encoding before funding.
+`keyId(key)` as a required enrollment check. A plain ERC-7913 verifier needs an authenticator
+adapter to enroll. Both deployment routes repeat the key check during creation.
 Ordinary authentication only needs the EIP-8571 interface. Verify authenticator code and retain
-the private keys. A valid ID alone cannot establish possession.
+the private keys. A valid ID alone establishes neither possession nor support for the chosen
+route. Before prefunding a native account, check that its authenticator supports transaction claims.
 
 | Authenticator | Public key input | Key ID | Inline proof |
 | --- | --- | --- | --- |
@@ -117,13 +120,18 @@ including the Keystore and Frames helper. See the [prediction tests](test/Univer
 
 **Breaking change.** Recompute predictions and signatures for this build. Existing local-signer wallets
 require explicit enrollment before a switch to Keystore-based authentication. Keep the original deployment
-inputs and keys for previously funded addresses. Rotation on one chain does not secure an unused
-address elsewhere.
+inputs and keys for previously funded addresses. Each chain keeps its own Keystore rows and nonces.
+Rotation on one chain does not secure an unused address elsewhere.
 
 ### ERC-4337
 
+[ERC-4337's factory rule](https://eips.ethereum.org/EIPS/eip-4337#factory-contracts) requires
+every `createAccount` call to come from `entryPoint.senderCreator()`. This sketch applies the
+rule to proxy creation only. The shared function also accepts the Frames entry point solely
+for native creation, a departure from the literal wording.
+
 1. Set `sender` to the prediction. For first use set `initCode` to the packed factory address followed by
-   `abi.encodeCall(factory.createAccount, (initial, index))`. Only EntryPoint's `SenderCreator` can call it.
+   `abi.encodeCall(factory.createAccount, (initial, index))`. EntryPoint's `SenderCreator` calls the factory.
    The constructor installs LeanAccount4337 behind an ERC-1967 proxy without executing Frames opcodes.
    Omit `initCode` after deployment.
 2. Use `execute(bytes32,bytes)` with ERC-7821 atomic batch mode `0x01` followed by 31 zero bytes and
@@ -138,7 +146,7 @@ and payment, and 8,000 bytes for the same operation with the hybrid signer. The 
 with a test paymaster and counter call measures 8,000 bytes. These are
 `abi.encode(packedUserOperation).length` measurements with a 499,999 verification gas limit. Actual calldata,
 paymaster data and [bundler policy](https://eips.ethereum.org/EIPS/eip-7562) matter. Public inclusion is
-not guaranteed. An arbitrary ERC-6492 checker cannot call the restricted deployment method.
+not guaranteed.
 
 **Bundler assumptions.** The Keystore uses account-associated slots. Under
 [ERC-7562 storage rules](https://eips.ethereum.org/EIPS/eip-7562#storage-rules), external storage
@@ -156,9 +164,9 @@ Allow gas for a cold signer row even if an invalid estimation signature skips th
 ### Native Default Account (experimental)
 
 In the [Frames model](test/frame/Factory.t.sol), proof frames for each required key precede
-deployment. A DEFAULT frame calls `createDefaultAccount(initial, index)` through the Frames
-entry point. The factory checks `TXPARAM_SENDER` against the prediction and sets a transient
-helper address. The constructor enrolls the key and executes
+deployment. A DEFAULT frame calls `createAccount(initial, index)` through the Frames entry
+point (`0xaa`). The factory requires `TXPARAM_SENDER` to match the predicted address and sets
+a transient helper address. The constructor enrolls the key and executes
 [SETSELFDELEGATE](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate) with the provisional
 default marker `0x8141`. The factory checks that the protocol deposited the expected indicator.
 
@@ -175,6 +183,16 @@ account to LeanAccount4337. It has no `setDelegate` exit.
 **ERC-1271** takes `auth` over `messageHash(hash)`. The EIP-712 domain is `LeanAccount`, version
 `1`, with the chain ID and account address. The signed type is `AccountMessage(bytes32 hash)`.
 The domain name stays unchanged across the contract rename.
+
+**Before deployment**, generic [ERC-6492](https://eips.ethereum.org/EIPS/eip-6492) checkers cannot
+call `createAccount` directly. Granting them access would let a third party choose the proxy
+route before the wallet chooses how to deploy.
+
+The [test-only experiment](test/ERC6492.t.sol) uses EntryPoint v0.9's `delegateAndRevert` to
+simulate deployment and ERC-1271 verification, then rolls back the proxy and its Keystore row.
+It shows what LeanAccount4337 would accept. The native Default Account may use different
+message signing rules even with the same Keystore. A shared predeployment check is deferred
+until those rules are defined.
 
 **Rotation** adds the replacement row, verifies possession through the Keystore and removes the old row
 atomically. The two IDs must differ. A failed check rolls back both writes.
@@ -216,6 +234,8 @@ An existing EOA can delegate directly to the implementation. For EIP-7702 use a 
 `initialize4337(initial)` or [sponsored initialization](test/SponsoredSetup.t.sol) via the ERC-4337
 `0x7702` path. The EOA separately signs `sponsoredSetupHash(account, initial)` and the incoming signer
 authorizes the UserOperation. The original ECDSA key retains control while it can redelegate the account.
+The [sponsored setup tests](test/SponsoredSetup.t.sol) measure 7,840 bytes for hybrid setup alone
+and 8,128 bytes for leanSPHINCS-only setup with a first action.
 
 The EIP-7702 path supports key rotation. Proxy migration is unavailable on an EOA.
 

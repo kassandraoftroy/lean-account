@@ -32,11 +32,11 @@ contract UniversalAccountFactoryTest is Setup {
         IAuthenticator other = IAuthenticator(address(new ExpensiveRegistration()));
         assertNotEq(predicted, factory.getAddress(_signer(other, initial.key), 22));
 
-        vm.expectRevert(UniversalAccountFactory.NotSenderCreator.selector);
+        vm.expectRevert(UniversalAccountFactory.UnauthorizedCaller.selector);
         factory.createAccount(initial, 22);
         vm.startPrank(address(entryPoint.senderCreator()));
-        assertEq(address(factory.createAccount(initial, 22)), predicted);
-        assertEq(address(factory.createAccount(initial, 22)), predicted);
+        assertEq(factory.createAccount(initial, 22), predicted);
+        assertEq(factory.createAccount(initial, 22), predicted);
         vm.stopPrank();
         _assertSigner(LeanAccount4337(payable(predicted)), initial);
     }
@@ -46,7 +46,7 @@ contract UniversalAccountFactoryTest is Setup {
         address predicted = factory.getAddress(initial, 0);
         vm.expectCall(factory.frameHelper(), bytes(""), 0);
         vm.prank(address(entryPoint.senderCreator()));
-        assertEq(address(factory.createAccount(initial, 0)), predicted);
+        assertEq(factory.createAccount(initial, 0), predicted);
         assertGt(predicted.code.length, 0);
         _assertSigner(LeanAccount4337(payable(predicted)), initial);
 

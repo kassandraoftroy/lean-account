@@ -10,6 +10,7 @@ import {IPortableAccountClassic} from "../src/interfaces/IPortableAccountClassic
 import {IKeystore} from "../src/interfaces/IKeystore.sol";
 import {IAuthenticator} from "../src/interfaces/IAuthenticator.sol";
 import {LeanAccount4337} from "../src/LeanAccount4337.sol";
+import {DefaultAuthenticators} from "../src/libraries/DefaultAuthenticators.sol";
 import {Setup} from "./utils/Setup.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 
@@ -72,6 +73,23 @@ contract SponsoredSetupTest is Setup {
         vm.prank(address(entryPoint.senderCreator()));
         vm.expectRevert(LeanAccount4337.AlreadyInitialized.selector);
         LeanAccount4337(payable(alice)).initializeSponsored4337(signer, authorization);
+    }
+
+    function test_sponsorPaysForHybridSetupWithoutAnAction() public {
+        (address owner, uint256 ownerKey) = makeAddrAndKey("new ECDSA key");
+        LeanSphincsSigner.Key memory key = _key("new PQ key");
+        IPortableAccountCore.Signer memory signer = DefaultAuthenticators.hybridSigner(owner, key.pkSeed, key.pkRoot);
+        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signer, _setupProof(signer), "");
+        op.signature = _auth(signer, bytes.concat(_ecdsa(ownerKey, digest), key.sign(digest, 0)));
+        emit log_named_uint("Sponsored hybrid setup bytes", abi.encode(op).length);
+        assertLe(abi.encode(op).length, 8192);
+        vm.signAndAttachDelegation(address(implementation), aliceKey);
+        _handle(op);
+
+        assertEq(entryPoint.getNonce(alice, 0), 1);
+        assertEq(alice.balance, 0);
+        assertLt(paymaster.getDeposit(), 1 ether);
+        _assertSigner(LeanAccount4337(payable(alice)), signer);
     }
 
     function test_sponsoredSetupCanUseANewEcdsaKeyWithoutAnAction() public {
