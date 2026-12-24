@@ -17,7 +17,7 @@
 ///   0x04  APPROVE(offset = 0, length = 0, scope = a)    exits this call successfully, with no data
 ///   0x05  SETSELFDELEGATE(delegate_address = a)         exits this call successfully, with no data
 /// Anything else reverts. Outside a frame transaction the instructions of EIP-8141 halt, and so does the call;
-/// SETSELFDELEGATE halts in an account that is not a delegated EOA.
+/// SETSELFDELEGATE requires an existing delegation or a creation context (EIP-7851).
 object "FrameHelper" {
     code {
         datacopy(0, dataoffset("runtime"), datasize("runtime"))

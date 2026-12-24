@@ -6,22 +6,13 @@ import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOper
 import {TestPaymasterAcceptAll} from "account-abstraction/test/TestPaymasterAcceptAll.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
-import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
-import {LeanAccountBase} from "../src/LeanAccountBase.sol";
+import {IPortableAccountClassic} from "../src/interfaces/IPortableAccountClassic.sol";
+import {IKeystore} from "../src/interfaces/IKeystore.sol";
+import {IAuthenticator} from "../src/interfaces/IAuthenticator.sol";
+import {LeanAccount4337} from "../src/LeanAccount4337.sol";
+import {DefaultAuthenticators} from "../src/libraries/DefaultAuthenticators.sol";
 import {Setup} from "./utils/Setup.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
-
-/// Prague supplies EIP-7702. Only the proposed EIP-7851 instruction is modeled: record the
-/// requested target without applying the deferred designation or changing ECDSA authority.
-contract SponsoredDelegationHarness is LeanAccountWith4337 {
-    address public pendingDelegate;
-
-    constructor(IEntryPoint entryPoint_, address helper) LeanAccountWith4337(entryPoint_, helper) {}
-
-    function _setSelfDelegate(address target) internal override {
-        pendingDelegate = target;
-    }
-}
 
 contract SponsoredSetupTest is Setup {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
@@ -35,12 +26,12 @@ contract SponsoredSetupTest is Setup {
         paymaster.deposit{value: 1 ether}();
     }
 
-    function _sponsored(IPortableAccountCore.Signer[] memory signers, bytes memory authorization, bytes memory callData)
+    function _sponsored(IPortableAccountCore.Signer memory signer, bytes memory authorization, bytes memory callData)
         internal
         view
         returns (PackedUserOperation memory op, bytes32 digest)
     {
-        bytes memory init = abi.encodeCall(implementation.initializeSponsored4337, (signers, authorization));
+        bytes memory init = abi.encodeCall(implementation.initialize7702, (signer, authorization));
         // Compute the UserOp hash before delegation. EntryPoint v0.9 substitutes the delegate for the marker.
         op = _op(alice, abi.encodePacked(address(implementation), init), callData);
         op.accountGasLimits = bytes32((uint256(499_999) << 128) | 250_000);
@@ -50,40 +41,46 @@ contract SponsoredSetupTest is Setup {
         op.initCode = abi.encodePacked(bytes20(hex"7702"), init);
     }
 
-    function _setupProof(IPortableAccountCore.Signer[] memory signers) internal view returns (bytes memory) {
-        return _ecdsa(aliceKey, implementation.sponsoredSetupHash(alice, signers));
+    function _setupProof(IPortableAccountCore.Signer memory signer) internal view returns (bytes memory) {
+        return _ecdsa(aliceKey, implementation.setup7702Hash(alice, signer));
     }
 
     function test_sponsorPaysForDelegationSetupAndFirstAction() public {
         LeanSphincsSigner.Key memory key = _key("new PQ key");
-        IPortableAccountCore.Signer[] memory signers = _leanSphincsSigners(key.pkSeed, key.pkRoot);
+        IPortableAccountCore.Signer memory signer = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         bytes memory callData = _singleCall(address(counter), 0, abi.encodeCall(counter.increment, ()));
-        bytes memory authorization = _setupProof(signers);
-        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, authorization, callData);
-        op.signature = _pack(key.sign(digest, 0));
+        bytes memory authorization = _setupProof(signer);
+        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signer, authorization, callData);
+        bytes memory proof = key.sign(digest, 0);
+        op.signature = _auth(signer, proof);
         emit log_named_uint("Sponsored PQ setup and first action bytes", abi.encode(op).length);
         assertLe(abi.encode(op).length, 8192);
         assertEq(alice.balance, 0);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
+        vm.expectCall(
+            address(signer.authenticator),
+            abi.encodeCall(IAuthenticator.authenticate, (digest, bytes.concat(signer.key, proof))),
+            1
+        );
         _handle(op);
 
         assertEq(counter.count(), 1);
         assertEq(alice.balance, 0);
         assertLt(paymaster.getDeposit(), 1 ether);
         assertEq(alice.code, abi.encodePacked(hex"ef0100", address(implementation)));
-        _assertSigners(LeanAccountWith4337(payable(alice)), signers);
+        _assertSigner(LeanAccount4337(payable(alice)), signer);
 
         vm.prank(address(entryPoint.senderCreator()));
-        vm.expectRevert(IPortableAccountCore.AlreadyInitialized.selector);
-        LeanAccountWith4337(payable(alice)).initializeSponsored4337(signers, authorization);
+        vm.expectRevert(LeanAccount4337.AlreadyInitialized.selector);
+        LeanAccount4337(payable(alice)).initialize7702(signer, authorization);
     }
 
-    function test_sponsoredHybridSetupFitsWithoutFirstAction() public {
+    function test_sponsorPaysForHybridSetupWithoutAnAction() public {
         (address owner, uint256 ownerKey) = makeAddrAndKey("new ECDSA key");
         LeanSphincsSigner.Key memory key = _key("new PQ key");
-        IPortableAccountCore.Signer[] memory list = _hybridSigners(owner, key);
-        (PackedUserOperation memory op, bytes32 digest) = _sponsored(list, _setupProof(list), "");
-        op.signature = _hybrid(ownerKey, key, digest);
+        IPortableAccountCore.Signer memory signer = DefaultAuthenticators.hybridSigner(owner, key.pkSeed, key.pkRoot);
+        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signer, _setupProof(signer), "");
+        op.signature = _auth(signer, bytes.concat(_ecdsa(ownerKey, digest), key.sign(digest, 0)));
         emit log_named_uint("Sponsored hybrid setup bytes", abi.encode(op).length);
         assertLe(abi.encode(op).length, 8192);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
@@ -92,145 +89,167 @@ contract SponsoredSetupTest is Setup {
         assertEq(entryPoint.getNonce(alice, 0), 1);
         assertEq(alice.balance, 0);
         assertLt(paymaster.getDeposit(), 1 ether);
-        _assertSigners(LeanAccountWith4337(payable(alice)), list);
+        _assertSigner(LeanAccount4337(payable(alice)), signer);
     }
 
-    /// Carter's first sponsored operation requests retirement of legacy ECDSA after validating
-    /// the new PQ key. Its only action is migrate to the current delegate, with no Frames.
-    function _retirement()
-        internal
-        view
-        returns (PackedUserOperation memory op, bytes32 digest, IPortableAccountCore.Signer[] memory signers)
-    {
-        LeanSphincsSigner.Key memory key = _key("Carter");
-        signers = _leanSphincsSigners(key.pkSeed, key.pkRoot);
-        bytes memory callData = abi.encodeCall(IPortableAccountCore.migrate, (address(implementation), ""));
-        (op, digest) = _sponsored(signers, _setupProof(signers), callData);
-        op.signature = _pack(key.sign(digest, 0));
-    }
-
-    function test_sponsoredSetupRequestsRetirementInTheFirstOperation() public {
-        implementation = new SponsoredDelegationHarness(entryPoint, frameHelper);
-        (PackedUserOperation memory op,, IPortableAccountCore.Signer[] memory signers) = _retirement();
+    function test_sponsoredSetupCanUseANewEcdsaKeyWithoutAnAction() public {
+        (address owner, uint256 ownerKey) = makeAddrAndKey("new ECDSA key");
+        IPortableAccountCore.Signer memory signer = _signer(ecdsaAuthenticator, abi.encodePacked(owner));
+        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signer, _setupProof(signer), "");
+        op.signature = _auth(signer, _ecdsa(ownerKey, digest));
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _handle(op);
-
-        SponsoredDelegationHarness account = SponsoredDelegationHarness(payable(alice));
-        assertEq(account.pendingDelegate(), address(implementation));
-        _assertSigners(account, signers);
-        assertEq(entryPoint.getNonce(address(account), 0), 1);
+        assertEq(entryPoint.getNonce(alice, 0), 1);
         assertEq(alice.balance, 0);
         assertLt(paymaster.getDeposit(), 1 ether);
+        _assertSigner(LeanAccount4337(payable(alice)), signer);
     }
 
-    function test_sponsorCannotAddRetirementToSetup() public {
+    function test_delegatedEoaCanSelfFundSetupAndFirstPaymentThroughSenderCreator() public {
+        LeanSphincsSigner.Key memory key = _key("alice");
+        IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        vm.signAndAttachDelegation(address(implementation), aliceKey);
+        LeanAccount4337 account = LeanAccount4337(payable(alice));
+        address[4] memory callers = [address(this), address(factory), address(entryPoint), alice];
+        for (uint256 i; i < callers.length; ++i) {
+            vm.prank(callers[i]);
+            vm.expectRevert(LeanAccount4337.NotInitializer.selector);
+            account.initialize4337(initial);
+        }
+        _assertNoSigner(alice);
+
+        vm.deal(alice, 2 ether);
+        PackedUserOperation memory op = _pay(account, 1 ether);
+        bytes memory init = abi.encodeCall(account.initialize7702, (initial, _setupProof(initial)));
+        op.initCode = abi.encodePacked(bytes20(hex"7702"), init);
+        op.signature = _auth(initial, key.sign(entryPoint.getUserOpHash(op), 0));
+        vm.expectEmit(address(keystore));
+        emit IKeystore.SignerAdded(alice, keccak256(initial.key), address(leanSphincsAuthenticator), 0);
+        _handle(op);
+        _assertSigner(account, initial);
+        assertLt(alice.balance, 1 ether);
+        assertEq(recipient.balance, 1 ether);
+    }
+
+    function test_sponsorCannotAddMigrationToSetup() public {
         (address incoming, uint256 incomingKey) = makeAddrAndKey("new signer");
-        IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](1);
-        signers[0] = _signer(ecdsaVerifier, abi.encodePacked(incoming));
-        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, _setupProof(signers), "");
-        op.signature = _pack(_ecdsa(incomingKey, digest));
-        op.callData = abi.encodeCall(IPortableAccountCore.migrate, (address(implementation), ""));
+        IPortableAccountCore.Signer memory signer = _signer(ecdsaAuthenticator, abi.encodePacked(incoming));
+        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signer, _setupProof(signer), "");
+        op.signature = _auth(signer, _ecdsa(incomingKey, digest));
+        op.callData = abi.encodeCall(IPortableAccountClassic.migrate, (address(implementation), ""));
 
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _expectFailedOp("AA24 signature error");
         _handle(op);
-        assertEq(LeanAccountWith4337(payable(alice)).signers().length, 0);
+        _assertNoSigner(alice);
     }
 
-    /// EntryPoint preserves successful validation when execution fails. On Prague, setup alone
-    /// succeeds and the EOA still has legacy ECDSA authority. Wallets must check the actual designation.
-    function test_without7851FailedRetirementKeepsSetup() public {
-        (PackedUserOperation memory op, bytes32 digest, IPortableAccountCore.Signer[] memory signers) = _retirement();
+    /// The EOA keeps its EIP-7702 delegation. Only a proxy can migrate through the classic wallet.
+    function test_sponsoredSetupSurvivesRejectedProxyMigrationOnDelegatedEoa() public {
+        LeanSphincsSigner.Key memory key = _key("Carter");
+        IPortableAccountCore.Signer memory signer = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        LeanAccount4337 target = new LeanAccount4337(entryPoint, keystore);
+        bytes memory callData = abi.encodeCall(IPortableAccountClassic.migrate, (address(target), ""));
+        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signer, _setupProof(signer), callData);
+        op.signature = _auth(signer, key.sign(digest, 0));
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         vm.expectEmit(address(entryPoint));
         emit IEntryPoint.UserOperationRevertReason(
-            digest, alice, 0, abi.encodeWithSelector(LeanAccountBase.FrameInstructionFailed.selector)
+            digest, alice, 0, abi.encodeWithSelector(LeanAccount4337.NotPortableAccount.selector)
         );
         _handle(op);
         assertEq(alice.code, abi.encodePacked(hex"ef0100", address(implementation)));
-        _assertSigners(LeanAccountWith4337(payable(alice)), signers);
+        LeanAccount4337 account = LeanAccount4337(payable(alice));
+        _assertSigner(account, signer);
+        assertEq(account.updateNonce(), 0);
+        assertEq(entryPoint.getNonce(alice, 0), 1);
+        assertEq(alice.balance, 0);
+        assertLt(paymaster.getDeposit(), 1 ether);
+        vm.prank(alice, alice);
+        vm.expectRevert(LeanAccount4337.NotPortableAccount.selector);
+        account.migrate(address(target), "");
     }
 
-    function test_sponsorCannotReplaceTheSignerList() public {
-        IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](1);
-        signers[0] = _signer(ecdsaVerifier, abi.encodePacked(alice));
-        bytes memory authorization = _setupProof(signers);
+    function test_sponsorCannotReplaceTheSigner() public {
+        IPortableAccountCore.Signer memory signer = _signer(ecdsaAuthenticator, abi.encodePacked(alice));
+        bytes memory authorization = _setupProof(signer);
         (address other, uint256 otherKey) = makeAddrAndKey("other");
-        signers[0].key = abi.encodePacked(other);
-        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, authorization, "");
-        op.signature = _pack(_ecdsa(otherKey, digest));
+        signer.key = abi.encodePacked(other);
+        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signer, authorization, "");
+        op.signature = _auth(signer, _ecdsa(otherKey, digest));
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         vm.expectRevert(
             abi.encodeWithSelector(
                 IEntryPoint.FailedOpWithRevert.selector,
                 0,
                 "AA13 EIP7702 sender init failed",
-                abi.encodeWithSelector(LeanAccountWith4337.InvalidProof.selector)
+                abi.encodeWithSelector(LeanAccount4337.InvalidProof.selector)
             )
         );
         _handle(op);
-        assertEq(LeanAccountWith4337(payable(alice)).signers().length, 0);
+        _assertNoSigner(alice);
     }
 
-    function test_firstUserOperationMustProveNewKeys() public {
-        IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](1);
-        signers[0] = _signer(ecdsaVerifier, abi.encodePacked(makeAddr("new signer")));
-        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signers, _setupProof(signers), "");
-        op.signature = _pack(_ecdsa(aliceKey, digest));
+    function test_firstUserOperationMustProveTheNewKey() public {
+        IPortableAccountCore.Signer memory signer =
+            _signer(ecdsaAuthenticator, abi.encodePacked(makeAddr("new signer")));
+        (PackedUserOperation memory op, bytes32 digest) = _sponsored(signer, _setupProof(signer), "");
+        op.signature = _auth(signer, _ecdsa(aliceKey, digest));
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         _expectFailedOp("AA24 signature error");
         _handle(op);
-        assertEq(LeanAccountWith4337(payable(alice)).signers().length, 0);
+        _assertNoSigner(alice);
     }
 
     function test_sponsoredSetupRequiresSenderCreator() public {
-        IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](1);
-        signers[0] = _signer(ecdsaVerifier, abi.encodePacked(alice));
-        bytes memory authorization = _setupProof(signers);
+        IPortableAccountCore.Signer memory signer = _signer(ecdsaAuthenticator, abi.encodePacked(alice));
+        bytes memory authorization = _setupProof(signer);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
-        vm.expectRevert(LeanAccountWith4337.NotInitializer.selector);
-        LeanAccountWith4337(payable(alice)).initializeSponsored4337(signers, authorization);
+        vm.expectRevert(LeanAccount4337.NotInitializer.selector);
+        LeanAccount4337(payable(alice)).initialize7702(signer, authorization);
+        vm.prank(alice, alice);
+        vm.expectRevert(LeanAccount4337.NotInitializer.selector);
+        LeanAccount4337(payable(alice)).initialize7702(signer, authorization);
     }
 
     function test_senderCreatorCannotInitializeAnEmptyProxy() public {
-        LeanAccountWith4337 proxy = LeanAccountWith4337(payable(address(new ERC1967Proxy(address(implementation), ""))));
-        IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](1);
-        signers[0] = _signer(ecdsaVerifier, abi.encodePacked(alice));
+        LeanAccount4337 proxy = LeanAccount4337(payable(address(new ERC1967Proxy(address(implementation), ""))));
+        IPortableAccountCore.Signer memory signer = _signer(ecdsaAuthenticator, abi.encodePacked(alice));
         vm.prank(address(entryPoint.senderCreator()));
-        vm.expectRevert(LeanAccountWith4337.NotInitializer.selector);
-        proxy.initializeSponsored4337(signers, "");
+        vm.expectRevert(LeanAccount4337.NotInitializer.selector);
+        proxy.initialize7702(signer, "");
     }
 
     function test_sponsoredSetupMatchesWalletTypedData() public view {
-        IPortableAccountCore.Signer[] memory signers = new IPortableAccountCore.Signer[](1);
-        signers[0] = _signer(ecdsaVerifier, abi.encodePacked(recipient));
+        IPortableAccountCore.Signer memory signer = _signer(ecdsaAuthenticator, abi.encodePacked(recipient));
         string memory typedData = string.concat(
             '{"types":{"EIP712Domain":[{"name":"name","type":"string"},{"name":"version","type":"string"},',
             '{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],',
-            '"Signer":[{"name":"verifier","type":"address"},{"name":"key","type":"bytes"}],',
-            '"Initialize4337":[{"name":"implementation","type":"address"},{"name":"signers","type":"Signer[]"}]},',
+            '"Signer":[{"name":"authenticator","type":"address"},{"name":"key","type":"bytes"}],',
+            '"Initialize4337":[{"name":"implementation","type":"address"},{"name":"signer","type":"Signer"}]},',
             '"primaryType":"Initialize4337","domain":{"name":"LeanAccount","version":"1","chainId":',
             vm.toString(block.chainid),
             ',"verifyingContract":"',
             vm.toString(alice),
             '"},"message":{"implementation":"',
             vm.toString(address(implementation)),
-            '","signers":[{"verifier":"',
-            vm.toString(address(ecdsaVerifier)),
+            '","signer":{"authenticator":"',
+            vm.toString(address(ecdsaAuthenticator)),
             '","key":"',
-            vm.toString(signers[0].key),
-            '"}]}}'
+            vm.toString(signer.key),
+            '"}}}'
         );
-        assertEq(implementation.sponsoredSetupHash(alice, signers), vm.eip712HashTypedData(typedData));
+        assertEq(implementation.setup7702Hash(alice, signer), vm.eip712HashTypedData(typedData));
     }
 
     function test_sponsoredSetupDomain() public {
-        IPortableAccountCore.Signer[] memory signers = _hybridSigners(alice, _key("new PQ key"));
-        bytes32 digest = implementation.sponsoredSetupHash(alice, signers);
-        assertNotEq(digest, implementation.sponsoredSetupHash(recipient, signers));
-        LeanAccountWith4337 other = new LeanAccountWith4337(entryPoint, frameHelper);
-        assertNotEq(digest, other.sponsoredSetupHash(alice, signers));
+        LeanSphincsSigner.Key memory key = _key("new PQ key");
+        IPortableAccountCore.Signer memory signer = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        bytes32 digest = implementation.setup7702Hash(alice, signer);
+        assertNotEq(digest, implementation.setup7702Hash(recipient, signer));
+        LeanAccount4337 other = new LeanAccount4337(entryPoint, keystore);
+        assertNotEq(digest, other.setup7702Hash(alice, signer));
         vm.chainId(block.chainid + 1);
-        assertNotEq(digest, implementation.sponsoredSetupHash(alice, signers));
+        assertNotEq(digest, implementation.setup7702Hash(alice, signer));
     }
 }

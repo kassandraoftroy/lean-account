@@ -1,119 +1,129 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
+import {Proxy} from "@openzeppelin/contracts/proxy/Proxy.sol";
+import {ERC1967Utils} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Utils.sol";
+import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
-import {LeanAccount} from "./LeanAccount.sol";
-import {IPortableAccountCore as Core} from "./interfaces/IPortableAccountCore.sol";
-import {IUniversalAccountFactory} from "./interfaces/IUniversalAccountFactory.sol";
-import {IVerifier} from "./interfaces/IVerifier.sol";
+import {IPortableAccountCore} from "./interfaces/IPortableAccountCore.sol";
+import {LeanAccount4337} from "./LeanAccount4337.sol";
+import {FrameCode} from "./libraries/FrameCode.sol";
 
-/// @notice Creates portable accounts at the same address on chains with matching deployments.
-/// @dev Every proxy starts on LeanAccount. The ordered signers and wallet-selected index determine the salt.
-///      The signers can choose any compatible destination without changing the address.
-contract UniversalAccountFactory is IUniversalAccountFactory {
-    LeanAccount public immutable initialImplementation;
-    bytes32 private immutable PROXY_HASH;
+/// @notice Experimental cross-chain pair: ERC-4337 proxy or native default account.
+/// @dev Assumes the default account reads this same Keystore and supports the enrolled
+///      authenticator. The current EIP-8141 key-slot design does not meet that assumption.
+contract UniversalAccountFactory {
+    LeanAccount4337 public immutable implementation;
+    address private immutable SENDER_CREATOR;
+    address private constant FRAME_ENTRY_POINT = address(0xaa);
+    uint256 private constant MAX_INITCODE_SIZE = 49_152; // EIP-3860
+    address public constant DEFAULT_ACCOUNT = address(0x8141);
+    address public immutable frameHelper;
+
+    /// @dev The constructor reads this only during CREATE2. The route stays out of the initcode.
+    address public transient creationHelper;
 
     event AccountCreated(address indexed account);
 
-    constructor(address frameHelper) {
-        initialImplementation = new LeanAccount(new Core.Signer[](0), frameHelper);
-        PROXY_HASH = keccak256(
-            abi.encodePacked(type(ERC1967Proxy).creationCode, abi.encode(address(initialImplementation), ""))
-        );
+    error UnauthorizedCaller();
+    error InvalidFrameHelper();
+    error WrongFrameSender();
+    error AlreadyDeployed();
+    error DelegationFailed();
+    error InitCodeTooLarge(uint256 size);
+
+    constructor(LeanAccount4337 implementation_, address frameHelper_) {
+        implementation = implementation_;
+        SENDER_CREATOR = implementation_.senderCreator();
+        require(frameHelper_.codehash == keccak256(FrameCode.FRAME_HELPER_RUNTIME), InvalidFrameHelper());
+        frameHelper = frameHelper_;
     }
 
-    function getAddress(Core.Signer[] calldata initial, uint256 deploymentNonce) external view returns (address) {
-        bytes32 salt = _salt(initial, deploymentNonce);
-        _checkOptionalKeys(initial);
-        return Create2.computeAddress(salt, PROXY_HASH);
+    /// @notice Check the initial key before returning a counterfactual funding address.
+    function getAddress(IPortableAccountCore.Signer calldata initial, uint256 index) external view returns (address) {
+        implementation.checkSigner(initial);
+        return Create2.computeAddress(bytes32(index), keccak256(_initCode(initial)));
     }
 
-    /// @notice DEFAULT deploy frame. Write only the ERC-1967 implementation slot before fee approval.
-    ///         The account checks the committed list and index against its own address when supplied.
-    function deploy(bytes32 salt) public returns (address account) {
-        account = address(new ERC1967Proxy{salt: salt}(address(initialImplementation), ""));
-        emit AccountCreated(account);
+    /// @notice SenderCreator requests an ERC-4337 proxy. The Frames entry point requests native delegation.
+    /// @dev The caller selects the route. Both use the same calldata, salt and CREATE2 initcode.
+    function createAccount(IPortableAccountCore.Signer calldata initial, uint256 index) external returns (address) {
+        bool proxy = msg.sender == SENDER_CREATOR;
+        require(proxy || msg.sender == FRAME_ENTRY_POINT, UnauthorizedCaller());
+
+        bytes memory code = _initCode(initial);
+        address predicted = Create2.computeAddress(bytes32(index), keccak256(code));
+        if (proxy) {
+            if (predicted.code.length != 0) return predicted;
+            return _deploy(index, code);
+        }
+        return _deployDefaultAccount(predicted, index, code);
     }
 
-    /// @notice Eager deployment for a relayer. Never call into an existing wallet.
-    function create(Core.Signer[] calldata initial, uint256 deploymentNonce) external returns (address account) {
-        bytes32 salt = _salt(initial, deploymentNonce);
-        account = Create2.computeAddress(salt, PROXY_HASH);
-        if (account.code.length == 0) _create(initial, deploymentNonce, salt);
-    }
-
-    /// @inheritdoc IUniversalAccountFactory
-    function createAndMigrateWithSig(
-        Core.Signer[] calldata initial,
-        uint256 deploymentNonce,
-        address target,
-        bytes calldata initData,
-        uint256 deadline,
-        bytes calldata signatures
-    ) external returns (address account) {
-        account = _createFresh(initial, deploymentNonce);
-        LeanAccount(payable(account)).migrateSigned(target, initData, deadline, signatures);
-    }
-
-    /// @inheritdoc IUniversalAccountFactory
-    function createAndMigrateWithClaim(
-        Core.Signer[] calldata initial,
-        uint256 deploymentNonce,
-        address target,
-        bytes calldata initData,
-        uint256 deadline
-    ) external returns (address account) {
-        account = _createFresh(initial, deploymentNonce);
-        LeanAccount(payable(account)).migrateWithClaim(target, initData, deadline);
-    }
-
-    function _createFresh(Core.Signer[] calldata initial, uint256 deploymentNonce) private returns (address) {
-        bytes32 salt = _salt(initial, deploymentNonce);
-        require(Create2.computeAddress(salt, PROXY_HASH).code.length == 0, Core.AlreadyInitialized());
-        return _create(initial, deploymentNonce, salt);
-    }
-
-    function _create(Core.Signer[] calldata initial, uint256 deploymentNonce, bytes32 salt)
+    /// @dev DEFAULT frame before the predicted sender's native VERIFY frame.
+    function _deployDefaultAccount(address predicted, uint256 index, bytes memory code)
         private
         returns (address account)
     {
-        account = deploy(salt);
-        LeanAccount(payable(account)).initializeProxy(initial, deploymentNonce);
+        // FrameHelper operation 1 reads TXPARAM_SENDER (0x02). The protocol must subsequently
+        // approve this sender for the transaction, including deployment, to be valid.
+        (bool ok, bytes memory result) = frameHelper.staticcall(abi.encodePacked(uint8(1), uint256(2)));
+        require(ok && result.length == 32 && abi.decode(result, (address)) == predicted, WrongFrameSender());
+        require(predicted.code.length == 0, AlreadyDeployed());
+
+        creationHelper = frameHelper;
+        account = _deploy(index, code);
+        creationHelper = address(0);
+        require(
+            _depositedCodeHash(account) == keccak256(abi.encodePacked(hex"ef0101", DEFAULT_ACCOUNT)), DelegationFailed()
+        );
     }
 
-    /// @dev `isKey` is an optional extension. Reject only a successful, 32-byte zero response. Forward the
-    ///      caller-supplied gas so a fork repricing does not silently disable the probe. Missing methods, reverts
-    ///      and malformed responses are ignored so plain ERC-7913 verifiers remain supported.
-    function _checkOptionalKeys(Core.Signer[] calldata initial) private view {
-        for (uint256 i; i < initial.length; ++i) {
-            Core.Signer calldata signer = initial[i];
-            (bool ok, bytes memory answer) =
-                address(signer.verifier).staticcall(abi.encodeCall(IVerifier.isKey, (signer.key)));
-            if (!ok || answer.length != 32) continue;
-            uint256 value;
+    function _depositedCodeHash(address account) internal view virtual returns (bytes32) {
+        return account.codehash;
+    }
+
+    function _deploy(uint256 index, bytes memory code) private returns (address account) {
+        account = Create2.deploy(0, bytes32(index), code);
+        emit AccountCreated(account);
+    }
+
+    function _initCode(IPortableAccountCore.Signer calldata initial) private view returns (bytes memory code) {
+        code = abi.encodePacked(type(UniversalAccountDeployment).creationCode, abi.encode(implementation, initial));
+        require(code.length <= MAX_INITCODE_SIZE, InitCodeTooLarge(code.length));
+    }
+}
+
+/// @dev Identical initcode for both routes. The initializer registers the key from the
+///      account being created. Only the proxy route stores an implementation address.
+contract UniversalAccountDeployment is Proxy {
+    error InvalidTransactionProof();
+
+    constructor(LeanAccount4337 implementation, IPortableAccountCore.Signer memory initial) {
+        UniversalAccountFactory factory = UniversalAccountFactory(msg.sender);
+        address helper = factory.creationHelper();
+        bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
+        if (helper == address(0)) {
+            ERC1967Utils.upgradeToAndCall(address(implementation), init);
+        } else {
+            bytes32 enrolled = abi.decode(Address.functionDelegateCall(address(implementation), init), (bytes32));
+            // Reuse the same PROOF frame(s) as the Default Account's subsequent VERIFY.
+            bytes memory auth = abi.encodePacked(initial.authenticator, initial.key);
+            (bytes32 id, bytes12 config) = implementation.keystore().authenticateTransaction(address(this), auth);
+            require(id == enrolled && config == 0, InvalidTransactionProof());
+
+            // Operation 5 executes SETSELFDELEGATE in the new account's context. EIP-7851
+            // deposits the pending indicator only if initcode returns no runtime bytes.
+            Address.functionDelegateCall(
+                helper, abi.encodePacked(uint8(5), uint256(uint160(factory.DEFAULT_ACCOUNT())))
+            );
             assembly ("memory-safe") {
-                value := mload(add(answer, 0x20))
+                return(0, 0)
             }
-            require(value != 0, Core.InvalidKey(signer.verifier, signer.key));
         }
     }
 
-    function _salt(Core.Signer[] calldata initial, uint256 deploymentNonce) private view returns (bytes32) {
-        require(initial.length != 0, Core.NoSigners());
-        for (uint256 i; i < initial.length; ++i) {
-            Core.Signer calldata signer = initial[i];
-            require(address(signer.verifier).code.length != 0, Core.NotAVerifier(signer.verifier));
-            require(signer.key.length != 0, Core.InvalidKey(signer.verifier, signer.key));
-            bytes32 keyHash = keccak256(signer.key);
-            for (uint256 j; j < i; ++j) {
-                require(
-                    address(signer.verifier) != address(initial[j].verifier) || keyHash != keccak256(initial[j].key),
-                    Core.DuplicateSigner(signer.verifier, signer.key)
-                );
-            }
-        }
-        return keccak256(abi.encode(initial, deploymentNonce));
+    function _implementation() internal view override returns (address) {
+        return ERC1967Utils.getImplementation();
     }
 }

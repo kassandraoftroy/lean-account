@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
+import {LeanAccount4337} from "../src/LeanAccount4337.sol";
 import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
 import {IERC7913SignatureVerifier} from "@openzeppelin/contracts/interfaces/IERC7913.sol";
 import {ILeanSphincs} from "lean-sphincs/ILeanSphincs.sol";
 import {LeanSphincs} from "lean-sphincs/LeanSphincs.sol";
-import {SignerValidation} from "../src/libraries/SignerValidation.sol";
-import {LeanSphincsVerifier} from "../src/verifiers/LeanSphincsVerifier.sol";
+import {LeanSphincsAuthenticator} from "../src/authenticators/LeanSphincsAuthenticator.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 import {Setup} from "./utils/Setup.sol";
 
@@ -20,24 +20,51 @@ contract VerifiersTest is Setup {
     /// The order of secp256k1.
     uint256 constant N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
 
-    function test_signerValidation_checksProofButRejectsEmptyKeyEvenOnMagic() public {
+    function test_authenticatorMatchesReferenceSignaturesAndRejectsZeroHash() public view {
+        string memory vector = vm.readFile(KAT);
+        bytes memory key = bytes.concat(
+            vm.parseJsonBytes(vector, ".vectors[0].pkSeed"), vm.parseJsonBytes(vector, ".vectors[0].pkRoot")
+        );
+        bytes memory data = bytes.concat(key, vm.parseJsonBytes(vector, ".vectors[0].signature"));
+        bytes32 hash = vm.parseJsonBytes32(vector, ".vectors[0].userOpHash");
+        assertEq(data.length, 6812);
+        assertEq(leanSphincsAuthenticator.authenticate(hash, data), keccak256(key));
+        assertEq(leanSphincsAuthenticator.authenticate(0, data), 0);
+        assertEq(leanSphincsAuthenticator.authenticate(hash, key), 0);
+        assertEq(leanSphincsAuthenticator.authenticateTransaction(key), 0);
+        assertEq(leanSphincsAuthenticator.authenticateTransaction(data), 0);
+        assertEq(leanSphincsAuthenticator.authenticate(hash, bytes.concat(data, hex"00")), 0);
+    }
+
+    function test_emptyKeyCannotSupplyItsOwnIdentityInTheProof() public {
         bytes32 hash = keccak256("estimate");
-        bytes memory signature = DUMMY_ECDSA_SIG;
-        bytes memory data = abi.encodeCall(IERC7913SignatureVerifier.verify, ("", hash, signature));
-        vm.expectCall(address(ecdsaVerifier), data, 1);
-        vm.mockCall(address(ecdsaVerifier), data, abi.encode(VALID));
-        assertFalse(SignerValidation.verify(_signer(ecdsaVerifier, ""), hash, signature));
+        bytes32 id = bytes32(uint256(uint160(alice)));
+        bytes memory data = bytes.concat(abi.encodePacked(alice), _ecdsa(aliceKey, hash));
+        assertEq(ecdsaAuthenticator.authenticate(hash, data), id);
+        LeanAccount4337 account = _create(_signer(ecdsaAuthenticator, abi.encodePacked(alice)));
+        vm.prank(address(account));
+        vm.expectPartialRevert(LeanAccount4337.InvalidKey.selector);
+        account.setSigner4337(id, _signer(ecdsaAuthenticator, ""), data);
     }
 
     // ------------------------------------------------------------------ ECDSA
 
-    function test_ecdsa_isKey() public view {
-        assertTrue(ecdsaVerifier.isKey(abi.encodePacked(alice)));
-        assertFalse(ecdsaVerifier.isKey(abi.encodePacked(address(0))), "the zero address");
-        assertFalse(ecdsaVerifier.isKey(abi.encode(alice)), "an address in a word");
-        assertFalse(ecdsaVerifier.isKey(abi.encodePacked(alice, hex"00")), "21 bytes");
-        assertFalse(ecdsaVerifier.isKey(abi.encodePacked(bytes19(bytes20(alice)))), "19 bytes");
-        assertFalse(ecdsaVerifier.isKey(""), "nothing");
+    function test_ecdsa_requiresAnInlineSignatureAndNonzeroHash() public view {
+        bytes32 hash = keccak256("message");
+        bytes memory key = abi.encodePacked(alice);
+        assertEq(ecdsaAuthenticator.authenticate(hash, key), 0);
+        assertEq(ecdsaAuthenticator.authenticate(0, bytes.concat(key, _ecdsa(aliceKey, 0))), 0);
+        assertEq(ecdsaAuthenticator.authenticateTransaction(key), 0);
+        assertEq(ecdsaAuthenticator.authenticateTransaction(bytes.concat(key, _ecdsa(aliceKey, hash))), 0);
+    }
+
+    function test_ecdsa_keyId() public view {
+        assertEq(ecdsaAuthenticator.keyId(abi.encodePacked(alice)), bytes32(uint256(uint160(alice))));
+        assertEq(ecdsaAuthenticator.keyId(abi.encodePacked(address(0))), 0, "the zero address");
+        assertEq(ecdsaAuthenticator.keyId(abi.encode(alice)), 0, "an address in a word");
+        assertEq(ecdsaAuthenticator.keyId(abi.encodePacked(alice, hex"00")), 0, "21 bytes");
+        assertEq(ecdsaAuthenticator.keyId(abi.encodePacked(bytes19(bytes20(alice)))), 0, "19 bytes");
+        assertEq(ecdsaAuthenticator.keyId(""), 0, "nothing");
     }
 
     function test_ecdsa_verify() public {
@@ -45,29 +72,31 @@ contract VerifiersTest is Setup {
         bytes32 hash = keccak256("an operation");
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, hash);
         bytes memory signature = abi.encodePacked(r, s, v);
-        assertEq(ecdsaVerifier.verify(key, hash, signature), VALID);
+        assertEq(ecdsaAuthenticator.verify(key, hash, signature), VALID);
 
-        assertEq(ecdsaVerifier.verify(key, keccak256("another operation"), signature), INVALID, "another hash");
-        assertEq(ecdsaVerifier.verify(abi.encodePacked(makeAddr("bob")), hash, signature), INVALID, "another key");
-        assertEq(ecdsaVerifier.verify(abi.encode(alice), hash, signature), INVALID, "the key in a word");
-        assertEq(ecdsaVerifier.verify("", hash, signature), INVALID, "no key");
+        assertEq(ecdsaAuthenticator.verify(key, keccak256("another operation"), signature), INVALID, "another hash");
+        assertEq(ecdsaAuthenticator.verify(abi.encodePacked(makeAddr("bob")), hash, signature), INVALID, "another key");
+        assertEq(ecdsaAuthenticator.verify(abi.encode(alice), hash, signature), INVALID, "the key in a word");
+        assertEq(ecdsaAuthenticator.verify("", hash, signature), INVALID, "no key");
         for (uint256 at = 0; at < 65; at++) {
-            assertEq(ecdsaVerifier.verify(key, hash, _flipped(signature, at, at % 8)), INVALID, "a bit");
+            assertEq(ecdsaAuthenticator.verify(key, hash, _flipped(signature, at, at % 8)), INVALID, "a bit");
         }
         // the other signature of the same hash by the same key (n - s, the other v), which ecrecover takes: its s is
         // in the upper half
         bytes32 highS = bytes32(N - uint256(s));
         uint8 otherV = v == 27 ? 28 : 27;
         assertEq(ecrecover(hash, otherV, r, highS), alice);
-        assertEq(ecdsaVerifier.verify(key, hash, abi.encodePacked(r, highS, otherV)), INVALID, "a high s");
-        assertEq(ecdsaVerifier.verify(key, hash, abi.encodePacked(r, s, uint8(v - 27))), INVALID, "v of 0 or 1");
-        assertEq(ecdsaVerifier.verify(key, hash, abi.encodePacked(r, s)), INVALID, "64 bytes");
-        assertEq(ecdsaVerifier.verify(key, hash, abi.encodePacked(r, s, v, hex"00")), INVALID, "66 bytes");
-        assertEq(ecdsaVerifier.verify(key, hash, ""), INVALID, "nothing");
-        assertEq(ecdsaVerifier.verify(key, hash, new bytes(65)), INVALID, "zeros");
+        assertEq(ecdsaAuthenticator.verify(key, hash, abi.encodePacked(r, highS, otherV)), INVALID, "a high s");
+        assertEq(ecdsaAuthenticator.verify(key, hash, abi.encodePacked(r, s, uint8(v - 27))), INVALID, "v of 0 or 1");
+        assertEq(ecdsaAuthenticator.verify(key, hash, abi.encodePacked(r, s)), INVALID, "64 bytes");
+        assertEq(ecdsaAuthenticator.verify(key, hash, abi.encodePacked(r, s, v, hex"00")), INVALID, "66 bytes");
+        assertEq(ecdsaAuthenticator.verify(key, hash, ""), INVALID, "nothing");
+        assertEq(ecdsaAuthenticator.verify(key, hash, new bytes(65)), INVALID, "zeros");
         // zeros recover to no address: not a signature under the zero address either
         assertEq(
-            ecdsaVerifier.verify(abi.encodePacked(address(0)), hash, new bytes(65)), INVALID, "zeros, the zero address"
+            ecdsaAuthenticator.verify(abi.encodePacked(address(0)), hash, new bytes(65)),
+            INVALID,
+            "zeros, the zero address"
         );
     }
 
@@ -76,34 +105,39 @@ contract VerifiersTest is Setup {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, hash);
         bytes memory signature = abi.encodePacked(r, s, v);
         vm.expectCall(address(1), abi.encode(hash, v, r, s), 3);
-        assertEq(ecdsaVerifier.verify(new bytes(20), hash, signature), INVALID);
-        assertEq(ecdsaVerifier.verify("", hash, signature), INVALID);
-        assertEq(ecdsaVerifier.verify(abi.encodePacked(alice, hex"00"), hash, signature), INVALID);
+        assertEq(ecdsaAuthenticator.verify(new bytes(20), hash, signature), INVALID);
+        assertEq(ecdsaAuthenticator.verify("", hash, signature), INVALID);
+        assertEq(ecdsaAuthenticator.verify(abi.encodePacked(alice, hex"00"), hash, signature), INVALID);
     }
 
     function testFuzz_ecdsa_verify(uint256 privateKey, bytes32 hash, bytes32 otherHash) public view {
         privateKey = bound(privateKey, 1, N - 1);
         vm.assume(hash != otherHash);
-        bytes memory key = abi.encodePacked(vm.addr(privateKey));
+        address signer = vm.addr(privateKey);
+        bytes memory key = abi.encodePacked(signer);
         bytes memory signature = _ecdsa(privateKey, hash);
-        assertTrue(ecdsaVerifier.isKey(key));
-        assertEq(ecdsaVerifier.verify(key, hash, signature), VALID);
-        assertEq(ecdsaVerifier.verify(key, otherHash, signature), INVALID);
+        assertEq(ecdsaAuthenticator.keyId(key), bytes32(uint256(uint160(signer))));
+        assertEq(ecdsaAuthenticator.verify(key, hash, signature), VALID);
+        assertEq(ecdsaAuthenticator.verify(key, otherHash, signature), INVALID);
     }
 
     // ------------------------------------------------------------------ leanSphincs
 
-    function test_leanSphincs_isKey() public view {
+    function test_leanSphincs_keyId() public view {
         bytes20 seed = bytes20(keccak256("seed"));
         bytes20 root = bytes20(keccak256("root"));
-        assertTrue(leanSphincsVerifier.isKey(abi.encodePacked(seed, root)));
-        assertTrue(leanSphincsVerifier.isKey(abi.encodePacked(bytes20(0), root)), "a zero seed is a seed");
-        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(seed, bytes20(0))), "a zero root");
-        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(seed, bytes19(root))), "39 bytes");
-        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(seed, root, hex"00")), "41 bytes");
-        assertFalse(leanSphincsVerifier.isKey(abi.encodePacked(bytes18(seed), bytes18(root))), "legacy 36-byte key");
-        assertFalse(leanSphincsVerifier.isKey(abi.encode(seed, root)), "two words");
-        assertFalse(leanSphincsVerifier.isKey(""), "nothing");
+        bytes memory key = abi.encodePacked(seed, root);
+        bytes memory zeroSeedKey = abi.encodePacked(bytes20(0), root);
+        assertEq(leanSphincsAuthenticator.keyId(key), keccak256(key));
+        assertEq(leanSphincsAuthenticator.keyId(zeroSeedKey), keccak256(zeroSeedKey), "a zero seed is a seed");
+        assertEq(leanSphincsAuthenticator.keyId(abi.encodePacked(seed, bytes20(0))), 0, "a zero root");
+        assertEq(leanSphincsAuthenticator.keyId(abi.encodePacked(seed, bytes19(root))), 0, "39 bytes");
+        assertEq(leanSphincsAuthenticator.keyId(abi.encodePacked(seed, root, hex"00")), 0, "41 bytes");
+        assertEq(
+            leanSphincsAuthenticator.keyId(abi.encodePacked(bytes18(seed), bytes18(root))), 0, "legacy 36-byte key"
+        );
+        assertEq(leanSphincsAuthenticator.keyId(abi.encode(seed, root)), 0, "two words");
+        assertEq(leanSphincsAuthenticator.keyId(""), 0, "nothing");
     }
 
     /// The message is the hash, then eight zero bytes: what the verifier accepts is what leanSphincs accepts for
@@ -115,45 +149,53 @@ contract VerifiersTest is Setup {
         bytes memory signature = key.sign(hash, 0);
         assertEq(signature.length, LEAN_SPHINCS_SIGNATURE);
         assertTrue(leanSphincs.verify(publicKey, abi.encodePacked(hash, bytes8(0)), signature));
-        assertEq(leanSphincsVerifier.verify(publicKey, hash, signature), VALID);
+        assertEq(leanSphincsAuthenticator.verify(publicKey, hash, signature), VALID);
 
         assertEq(
-            leanSphincsVerifier.verify(publicKey, keccak256("another operation"), signature), INVALID, "another hash"
+            leanSphincsAuthenticator.verify(publicKey, keccak256("another operation"), signature),
+            INVALID,
+            "another hash"
         );
         assertEq(
-            leanSphincsVerifier.verify(publicKey, hash, key.sign(hash, 0x0000000000000001)),
+            leanSphincsAuthenticator.verify(publicKey, hash, key.sign(hash, 0x0000000000000001)),
             INVALID,
             "another end of message"
         );
         assertEq(
-            leanSphincsVerifier.verify(publicKey, hash, key.sign(hash, 0x8000000000000000)),
+            leanSphincsAuthenticator.verify(publicKey, hash, key.sign(hash, 0x8000000000000000)),
             INVALID,
             "another end of message"
         );
-        assertEq(leanSphincsVerifier.verify(_publicKey(_key("mallory")), hash, signature), INVALID, "another key");
+        assertEq(leanSphincsAuthenticator.verify(_publicKey(_key("mallory")), hash, signature), INVALID, "another key");
         assertEq(
-            leanSphincsVerifier.verify(abi.encodePacked(key.pkRoot, key.pkSeed), hash, signature),
+            leanSphincsAuthenticator.verify(abi.encodePacked(key.pkRoot, key.pkSeed), hash, signature),
             INVALID,
             "root || seed"
         );
         assertEq(
-            leanSphincsVerifier.verify(abi.encodePacked(publicKey, hex"00"), hash, signature),
+            leanSphincsAuthenticator.verify(abi.encodePacked(publicKey, hex"00"), hash, signature),
             INVALID,
             "41 bytes of key"
         );
-        assertEq(leanSphincsVerifier.verify(abi.encodePacked(key.pkSeed), hash, signature), INVALID, "20 bytes of key");
-        assertEq(leanSphincsVerifier.verify("", hash, signature), INVALID, "no key");
         assertEq(
-            leanSphincsVerifier.verify(abi.encodePacked(key.pkSeed, bytes20(0)), hash, signature),
+            leanSphincsAuthenticator.verify(abi.encodePacked(key.pkSeed), hash, signature), INVALID, "20 bytes of key"
+        );
+        assertEq(leanSphincsAuthenticator.verify("", hash, signature), INVALID, "no key");
+        assertEq(
+            leanSphincsAuthenticator.verify(abi.encodePacked(key.pkSeed, bytes20(0)), hash, signature),
             INVALID,
             "a zero root"
         );
         for (uint256 at = 0; at < LEAN_SPHINCS_SIGNATURE; at += 53) {
-            assertEq(leanSphincsVerifier.verify(publicKey, hash, _flipped(signature, at, at % 8)), INVALID, "a bit");
+            assertEq(
+                leanSphincsAuthenticator.verify(publicKey, hash, _flipped(signature, at, at % 8)), INVALID, "a bit"
+            );
         }
-        assertEq(leanSphincsVerifier.verify(publicKey, hash, bytes.concat(signature, hex"00")), INVALID, "a byte more");
-        assertEq(leanSphincsVerifier.verify(publicKey, hash, ""), INVALID, "nothing");
-        assertEq(leanSphincsVerifier.verify(publicKey, hash, new bytes(LEAN_SPHINCS_SIGNATURE)), INVALID, "zeros");
+        assertEq(
+            leanSphincsAuthenticator.verify(publicKey, hash, bytes.concat(signature, hex"00")), INVALID, "a byte more"
+        );
+        assertEq(leanSphincsAuthenticator.verify(publicKey, hash, ""), INVALID, "nothing");
+        assertEq(leanSphincsAuthenticator.verify(publicKey, hash, new bytes(LEAN_SPHINCS_SIGNATURE)), INVALID, "zeros");
     }
 
     function test_leanSphincs_invalidKeysStillRunVerification() public {
@@ -164,9 +206,9 @@ contract VerifiersTest is Setup {
         vm.expectCall(address(leanSphincs), data, 3);
         // Even a successful backend result cannot authorize an invalid key.
         vm.mockCall(address(leanSphincs), data, abi.encode(true));
-        assertEq(leanSphincsVerifier.verify(new bytes(40), hash, signature), INVALID);
-        assertEq(leanSphincsVerifier.verify("", hash, signature), INVALID);
-        assertEq(leanSphincsVerifier.verify(new bytes(41), hash, signature), INVALID);
+        assertEq(leanSphincsAuthenticator.verify(new bytes(40), hash, signature), INVALID);
+        assertEq(leanSphincsAuthenticator.verify("", hash, signature), INVALID);
+        assertEq(leanSphincsAuthenticator.verify(new bytes(41), hash, signature), INVALID);
     }
 
     /// The signatures of leanSphincs's reference signer (script/kat.py), each of hash || 0x0000000000000000.
@@ -180,18 +222,18 @@ contract VerifiersTest is Setup {
             );
             bytes32 hash = vm.parseJsonBytes32(json, string.concat(at, "userOpHash"));
             bytes memory signature = vm.parseJsonBytes(json, string.concat(at, "signature"));
-            assertTrue(leanSphincsVerifier.isKey(key));
-            assertEq(leanSphincsVerifier.verify(key, hash, signature), VALID);
-            assertEq(leanSphincsVerifier.verify(key, hash, _flipped(signature, 777 * (i + 1), 3)), INVALID);
+            assertEq(leanSphincsAuthenticator.keyId(key), keccak256(key));
+            assertEq(leanSphincsAuthenticator.verify(key, hash, signature), VALID);
+            assertEq(leanSphincsAuthenticator.verify(key, hash, _flipped(signature, 777 * (i + 1), 3)), INVALID);
         }
     }
 
     function test_leanSphincs_needsItsVerifier() public {
-        assertEq(address(LeanSphincsVerifier(address(leanSphincsVerifier)).leanSphincs()), address(leanSphincs));
-        vm.expectRevert(LeanSphincsVerifier.NoLeanSphincs.selector);
-        new LeanSphincsVerifier(ILeanSphincs(makeAddr("nothing")), leanSphincsProof);
-        vm.expectRevert(LeanSphincsVerifier.NoLeanSphincs.selector);
-        new LeanSphincsVerifier(ILeanSphincs(address(ecdsaVerifier)), leanSphincsProof);
+        assertEq(address(leanSphincsAuthenticator.leanSphincs()), address(leanSphincs));
+        vm.expectRevert(LeanSphincsAuthenticator.NoLeanSphincs.selector);
+        new LeanSphincsAuthenticator(ILeanSphincs(makeAddr("nothing")));
+        vm.expectRevert(LeanSphincsAuthenticator.NoLeanSphincs.selector);
+        new LeanSphincsAuthenticator(ILeanSphincs(address(ecdsaAuthenticator)));
     }
 
     // ------------------------------------------------------------------ the code
@@ -249,9 +291,15 @@ contract VerifiersTest is Setup {
             0xfe,
             0xff
         ];
-        address[4] memory contracts =
-            [address(implementation), address(ecdsaVerifier), address(leanSphincsVerifier), address(leanSphincs)];
-        string[4] memory names = ["LeanAccountWith4337", "EcdsaVerifier", "LeanSphincsVerifier", "LeanSphincs"];
+        address[5] memory contracts = [
+            address(implementation),
+            address(ecdsaAuthenticator),
+            address(leanSphincsAuthenticator),
+            address(leanSphincs),
+            address(keystore)
+        ];
+        string[5] memory names =
+            ["LeanAccount4337", "EcdsaAuthenticator", "LeanSphincsAuthenticator", "LeanSphincs", "Keystore"];
         for (uint256 c = 0; c < contracts.length; c++) {
             uint256[256] memory count = _instructions(contracts[c]);
             for (uint256 i = 0; i < forbidden.length; i++) {
@@ -260,8 +308,8 @@ contract VerifiersTest is Setup {
                 if (c == 0 && (forbidden[i] == 0xf4 || forbidden[i] == 0x5c || forbidden[i] == 0x5d)) continue;
                 assertEq(count[forbidden[i]], 0, string.concat(names[c], ": instruction ", vm.toString(forbidden[i])));
             }
-            // SLOAD, SSTORE: the account's own signers, and nowhere else
-            if (c == 0) assertGt(count[0x54] * count[0x55], 0, "the account keeps its signers");
+            // Persistent state only for wallet upgrades and the external Keystore.
+            if (c == 0 || c == 4) assertGt(count[0x54] * count[0x55], 0, names[c]);
             else assertEq(count[0x54] + count[0x55], 0, string.concat(names[c], ": storage"));
         }
         uint256[256] memory inLeanSphincs = _instructions(address(leanSphincs));
@@ -273,19 +321,18 @@ contract VerifiersTest is Setup {
         assertGt(inLeanSphincs[0x20], 0, "KECCAK256");
     }
 
-    /// Account creation uses storage only on the newly created proxy.
-    function test_theFactoryReadsAndWritesNoStorage() public {
+    /// The factory owns no accounts or keys.
+    function test_theFactoryReadsAndWritesNoPersistentStorage() public {
         LeanSphincsSigner.Key memory key = _key("alice");
-        IPortableAccountCore.Signer[] memory initial = _hybridSigners(alice, key);
+        IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
+        vm.startPrank(address(entryPoint.senderCreator()));
         vm.record();
-        factory.create(initial, 0);
-        factory.create(initial, 42);
-        factory.create(initial, 42);
-        factory.getAddress(initial, 42);
+        for (uint256 i; i < 2; ++i) {
+            assertEq(factory.createAccount(initial, i), factory.getAddress(initial, i));
+        }
+        vm.stopPrank();
         (bytes32[] memory reads, bytes32[] memory writes) = vm.accesses(address(factory));
         assertEq(reads.length + writes.length, 0, "CREATE2 factory");
-        (reads, writes) = vm.accesses(address(initialImplementation));
-        assertEq(reads.length + writes.length, 0, "bootloader");
         (reads, writes) = vm.accesses(address(implementation));
         assertEq(reads.length + writes.length, 0, "the implementation");
     }

@@ -3,19 +3,19 @@ pragma solidity ^0.8.28;
 
 import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
-import {LeanAccount} from "../src/LeanAccount.sol";
-import {LeanAccountWith4337} from "../src/LeanAccountWith4337.sol";
-import {IPortableAccountCore as Core} from "../src/interfaces/IPortableAccountCore.sol";
-import {IFrameVerifier} from "../src/interfaces/IFrameVerifier.sol";
-import {IVerifier} from "../src/interfaces/IVerifier.sol";
-import {SetupWallet} from "./GenericBootloader.t.sol";
-import {ModeledFrameHelper} from "./frame/FrameModel.sol";
+import {LeanAccount4337} from "../src/LeanAccount4337.sol";
+import {IPortableAccountCore} from "../src/interfaces/IPortableAccountCore.sol";
+import {EcdsaAuthenticator} from "../src/authenticators/EcdsaAuthenticator.sol";
+import {IAuthenticator} from "../src/interfaces/IAuthenticator.sol";
+import {IKeyId} from "../src/interfaces/IKeyId.sol";
+import {PaymentWallet} from "./utils/PaymentWallet.sol";
 import {FrameSetup} from "./frame/FrameSetup.sol";
 import {LeanSphincsSigner} from "./utils/LeanSphincsSigner.sol";
 
-contract ClaimOnlyVerifier is IFrameVerifier {
-    function frameClaim(bytes calldata key) external pure returns (address, uint8, bytes memory) {
-        return (address(0x81a1), 32, abi.encode(address(bytes20(key))));
+/// A registration contract that cannot authenticate messages.
+contract RegistrationOnly is IKeyId {
+    function keyId(bytes calldata key) external pure returns (bytes32) {
+        return keccak256(key);
     }
 }
 
@@ -26,14 +26,13 @@ contract ERC1271Test is FrameSetup {
     bytes4 constant INVALID = 0xffffffff;
     bytes32 constant HASH = keccak256("application message");
 
-    function _single() private view returns (Core.Signer[] memory list) {
-        list = new Core.Signer[](1);
-        list[0] = _signer(ecdsaVerifier, abi.encodePacked(alice));
+    function _single() private view returns (IPortableAccountCore.Signer memory initial) {
+        initial = _signer(ecdsaAuthenticator, abi.encodePacked(alice));
     }
 
-    function test_defaultAccountBindsAccountChainAndHashButAllowsAnyCaller() public {
-        LeanAccount account = LeanAccount(payable(factory.create(_single(), 0)));
-        LeanAccount vault = LeanAccount(payable(factory.create(_single(), 1)));
+    function test_messageBindsAccountChainAndHashButAllowsAnyCaller() public {
+        LeanAccount4337 account = _create(_single());
+        LeanAccount4337 vault = _create(_single());
         bytes32 domain = keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
@@ -46,162 +45,137 @@ contract ERC1271Test is FrameSetup {
         bytes32 message = keccak256(abi.encode(keccak256("AccountMessage(bytes32 hash)"), HASH));
         bytes32 digest = keccak256(abi.encodePacked(hex"1901", domain, message));
         assertEq(account.messageHash(HASH), digest);
-        bytes memory proof = _pack(_ecdsa(aliceKey, digest));
+        bytes memory proof = _auth(_single(), _ecdsa(aliceKey, digest));
         assertEq(account.isValidSignature(HASH, proof), VALID);
         vm.prank(recipient);
         assertEq(account.isValidSignature(HASH, proof), VALID);
         assertEq(account.isValidSignature(bytes32(0), proof), INVALID);
-        assertEq(account.isValidSignature(HASH, _pack(_ecdsa(aliceKey, HASH))), INVALID);
+        assertEq(account.isValidSignature(HASH, _auth(_single(), _ecdsa(aliceKey, HASH))), INVALID);
         assertEq(vault.isValidSignature(HASH, proof), INVALID);
         vm.chainId(block.chainid + 1);
         assertEq(account.isValidSignature(HASH, proof), INVALID);
     }
 
-    function test_hybridRequiresEveryInlineProofInOrder() public {
-        LeanSphincsSigner.Key memory key = _key("message");
-        LeanAccount account = LeanAccount(payable(factory.create(_hybridSigners(alice, key), 0)));
-        bytes32 digest = account.messageHash(HASH);
-        bytes memory ecdsa = _ecdsa(aliceKey, digest);
-        bytes memory pq = key.sign(digest, 0);
-        bytes memory proof = _pack(ecdsa, pq);
-        assertEq(account.isValidSignature(HASH, proof), VALID);
-        assertEq(account.isValidSignature(HASH, _pack(ecdsa)), INVALID);
-        assertEq(account.isValidSignature(HASH, _pack(pq, ecdsa)), INVALID);
-        assertEq(account.isValidSignature(HASH, _pack(DUMMY_ECDSA_SIG, pq)), INVALID);
-        assertEq(account.isValidSignature(HASH, _flipped(proof, proof.length - 1, 0)), INVALID);
-        assertEq(account.isValidSignature(HASH, bytes.concat(proof, hex"00")), INVALID);
-    }
-
-    function test_emptyPolicyMalformedProofsAndMissingEvmVerifierReturnFailure() public {
-        LeanAccount account = LeanAccount(payable(factory.deploy(keccak256(abi.encode(_single(), uint256(0))))));
-        assertEq(account.isValidSignature(HASH, ""), INVALID);
-        assertEq(account.isValidSignature(HASH, hex"01"), INVALID);
-        account.initializeProxy(_single(), 0);
+    function test_emptyPolicyMalformedProofsAndMissingAuthenticatorReturnFailure() public {
+        assertEq(implementation.isValidSignature(HASH, ""), INVALID);
+        assertEq(implementation.isValidSignature(HASH, hex"01"), INVALID);
+        LeanAccount4337 account = _create(_single());
         assertEq(account.isValidSignature(HASH, ""), INVALID);
         assertEq(account.isValidSignature(HASH, hex"004100"), INVALID);
 
-        Core.Signer[] memory list = _single();
-        list[0].verifier = IVerifier(address(new ClaimOnlyVerifier()));
-        LeanAccount claimOnly = new LeanAccount(list, frameHelper);
-        bytes memory proof = _pack(_ecdsa(aliceKey, claimOnly.messageHash(HASH)));
-        assertEq(claimOnly.isValidSignature(HASH, proof), INVALID);
+        IPortableAccountCore.Signer memory initial = _single();
+        initial.authenticator = IAuthenticator(address(new RegistrationOnly()));
+        LeanAccount4337 registrationOnly = _create(initial);
+        bytes memory proof = _auth(initial, _ecdsa(aliceKey, registrationOnly.messageHash(HASH)));
+        assertEq(registrationOnly.isValidSignature(HASH, proof), INVALID);
+        assertEq(registrationOnly.isValidSignature(HASH, _auth(initial)), INVALID);
     }
 
     function test_claimModeOutsideFramesReturnsFailure() public {
-        LeanAccount account = LeanAccount(payable(factory.create(_single(), 0)));
+        LeanAccount4337 account = _create(_single());
         // Run the deployed helper on an EVM where HASCLAIM halts exceptionally.
-        bytes4 result = account.isValidSignature{gas: 200_000}(HASH, hex"01");
+        bytes4 result = account.isValidSignature{gas: 200_000}(HASH, _auth(_single()));
         assertEq(result, INVALID);
-        assertEq(account.isValidSignature(HASH, _pack(_ecdsa(aliceKey, account.messageHash(HASH)))), VALID);
+        assertEq(account.isValidSignature(HASH, _auth(_single(), _ecdsa(aliceKey, account.messageHash(HASH)))), VALID);
     }
 
-    function test_sameHybridSignaturesWorkInlineAndAsTransactionLocalClaims() public {
+    function test_samePqSignatureWorksInlineAndAsTransactionLocalClaim() public {
         LeanSphincsSigner.Key memory key = _key("order");
-        Core.Signer[] memory list = _hybridSigners(alice, key);
-        LeanAccount account = LeanAccount(payable(factory.create(list, 0)));
-        LeanAccount vault = LeanAccount(payable(factory.create(list, 1)));
+        IPortableAccountCore.Signer memory initial = _signer(framePq, _publicKey(key));
+        LeanAccount4337 account = _create(initial);
+        LeanAccount4337 vault = _create(initial);
         bytes32 digest = account.messageHash(HASH);
-        (uint8 v, bytes32 r, bytes32 s) = vm.sign(aliceKey, digest);
         bytes memory pq = key.sign(digest, 0);
-        bytes memory inlineProof = _pack(abi.encodePacked(r, s, v), pq);
-        assertEq(account.isValidSignature(HASH, inlineProof), VALID);
+        vm.expectCall(
+            address(initial.authenticator),
+            abi.encodeCall(IAuthenticator.authenticate, (digest, bytes.concat(initial.key, pq)))
+        );
+        assertEq(account.isValidSignature(HASH, _auth(initial, pq)), VALID);
 
-        vm.etch(frameHelper, address(new ModeledFrameHelper(model)).code);
         _begin(bundler);
-        model.proofFrame(SECP256K1_VERIFIER, abi.encode(alice), digest, abi.encodePacked(v - 27, r, s));
-        assertEq(account.isValidSignature(HASH, hex"01"), INVALID);
-        model.proofFrame40(leanSphincsProof, _publicKey(key), digest, 0, pq);
-        assertEq(account.isValidSignature(HASH, hex"01"), VALID);
+        assertEq(account.isValidSignature(HASH, _auth(initial)), INVALID);
+        model.proofFrame40(LEAN_SPHINCS_VERIFIER, _publicKey(key), digest, 0, pq);
+        // The claim still requires its authenticator and key, even with no inline signature.
+        assertEq(account.isValidSignature(HASH, ""), INVALID);
+        assertEq(account.isValidSignature(HASH, _auth(initial)), VALID);
         vm.prank(recipient);
-        assertEq(account.isValidSignature(HASH, hex"01"), VALID);
-        assertEq(account.isValidSignature(HASH, hex"0100"), INVALID);
+        assertEq(account.isValidSignature(HASH, _auth(initial)), VALID);
+        assertEq(account.isValidSignature(HASH, hex"01"), INVALID);
+        assertEq(account.isValidSignature(HASH, _auth(initial, hex"00")), INVALID);
         assertEq(account.isValidSignature(HASH, hex"02"), INVALID);
-        assertEq(account.isValidSignature(digest, hex"01"), INVALID);
-        assertEq(vault.isValidSignature(HASH, hex"01"), INVALID);
-        assertFalse(model.senderApproved());
-        assertEq(model.payer(), address(0));
+        assertEq(account.isValidSignature(digest, _auth(initial)), INVALID);
+        assertEq(vault.isValidSignature(HASH, _auth(initial)), INVALID);
 
         _begin(bundler);
-        assertEq(account.isValidSignature(HASH, hex"01"), INVALID);
-        assertEq(account.isValidSignature(HASH, inlineProof), VALID);
+        assertEq(account.isValidSignature(HASH, _auth(initial)), INVALID);
+        assertEq(account.isValidSignature(HASH, _auth(initial, pq)), VALID);
     }
 
-    function test_messageClaimIsIndependentOfSenderApprovalAndSurvivesMigration() public {
-        LeanAccountWith4337 account = _create(_single());
-        vm.etch(frameHelper, address(new ModeledFrameHelper(model)).code);
-        _proveEcdsa(aliceKey, 0, _begin(address(account)));
-        _verify(address(account), APPROVE_EXECUTION_AND_PAYMENT);
-        assertEq(account.isValidSignature(HASH, hex"01"), INVALID);
+    function test_messageClaimIsIndependentOfTransactionClaim() public {
+        IPortableAccountCore.Signer memory initial = _single();
+        LeanAccount4337 account = _create(initial);
+        bytes memory auth = _auth(initial);
+        _proveEcdsa(aliceKey, 0, _begin(bundler));
+        assertEq(_transactionSigner(address(account), initial), aliceKeyId);
+        assertEq(account.isValidSignature(HASH, auth), INVALID);
         // Even a zero application hash must be wrapped before querying HASCLAIM.
-        assertEq(account.isValidSignature(bytes32(0), hex"01"), INVALID);
+        assertEq(account.isValidSignature(bytes32(0), auth), INVALID);
 
         bytes32 digest = account.messageHash(HASH);
         bytes32 wrappedZero = account.messageHash(bytes32(0));
-        _begin(address(account));
+        _begin(bundler);
         _proveEcdsa(aliceKey, digest, digest);
         _proveEcdsa(aliceKey, wrappedZero, wrappedZero);
-        assertEq(account.isValidSignature(bytes32(0), hex"01"), VALID);
-        assertEq(account.isValidSignature(HASH, hex"01"), VALID);
-        _verifyReverts(
-            address(account), APPROVE_EXECUTION_AND_PAYMENT, _missing(0, SECP256K1_VERIFIER, aliceFrameKeyHash)
-        );
-
-        // Switch to the Frames-only wallet without changing the signers.
-        _proveEcdsa(aliceKey, 0, _begin(address(account)));
-        _proveEcdsa(aliceKey, digest, digest);
-        _verify(address(account), APPROVE_EXECUTION_AND_PAYMENT);
-        assertEq(account.isValidSignature(HASH, hex"01"), VALID);
-        assertTrue(
-            _senderFrame(address(account), 0, abi.encodeCall(Core.migrate, (address(initialImplementation), "")))
-        );
-        assertEq(account.implementation(), address(initialImplementation));
-        assertEq(account.updateNonce(), 1);
-        assertEq(account.messageHash(HASH), digest);
-        assertEq(account.isValidSignature(HASH, hex"01"), VALID);
+        assertEq(account.isValidSignature(bytes32(0), auth), VALID);
+        assertEq(account.isValidSignature(HASH, auth), VALID);
+        assertEq(_transactionSigner(address(account), initial), bytes32(0));
     }
 
-    function test_claimModeChecksDelegatedAccountAndRejectsLegacyAdapters() public {
-        _delegate(address(initialImplementation));
-        LeanAccount account = LeanAccount(payable(alice));
-        vm.etch(frameHelper, address(new ModeledFrameHelper(model)).code);
-        _proveEcdsa(aliceKey, 0, _begin(alice));
-        vm.prank(alice);
-        account.initialize(_single());
-
+    function test_classicAuthenticatorOnlyAcceptsInlineProofs() public {
+        IPortableAccountCore.Signer memory initial = _signer(new EcdsaAuthenticator(), aliceBytes);
+        LeanAccount4337 account = _create(initial);
         bytes32 digest = account.messageHash(HASH);
         _begin(bundler);
         _proveEcdsa(aliceKey, digest, digest);
-        assertEq(account.isValidSignature(HASH, hex"01"), VALID);
-        bytes memory query = abi.encodeCall(IFrameVerifier.frameClaim, (aliceBytes));
-        vm.mockCall(address(ecdsaVerifier), query, abi.encode(SECP256K1_VERIFIER, bytes32(uint256(uint160(alice)))));
-        assertEq(account.isValidSignature(HASH, hex"01"), INVALID);
-        assertEq(account.isValidSignature(HASH, _pack(_ecdsa(aliceKey, digest))), VALID);
+        assertEq(account.isValidSignature(HASH, _auth(initial)), INVALID);
+        // The frame adapter proves the same id but is not the authenticator in the row.
+        assertEq(account.isValidSignature(HASH, _auth(_single())), INVALID);
+        assertEq(account.isValidSignature(HASH, _auth(initial, _ecdsa(aliceKey, digest))), VALID);
     }
 
-    function test_framesOnlyKeyCanProveAMessageButOneClaimCannotCountTwice() public {
-        Core.Signer[] memory single = _single();
-        single[0].verifier = IVerifier(address(new ClaimOnlyVerifier()));
-        LeanAccount account = LeanAccount(payable(factory.create(single, 0)));
-        Core.Signer[] memory aliases = new Core.Signer[](2);
-        aliases[0] = single[0];
-        aliases[1] = _signer(ecdsaVerifier, aliceBytes);
-        LeanAccount duplicate = LeanAccount(payable(factory.create(aliases, 0)));
-        vm.etch(frameHelper, address(new ModeledFrameHelper(model)).code);
-        _begin(bundler);
+    function test_claimModeRequiresExactlyTheEnrolledIdAndRejectsMalformedResults() public {
+        IPortableAccountCore.Signer memory initial = _single();
+        LeanAccount4337 account = _create(initial);
         bytes32 digest = account.messageHash(HASH);
-        _proveEcdsa(aliceKey, digest, digest);
-        bytes32 other = duplicate.messageHash(HASH);
-        _proveEcdsa(aliceKey, other, other);
-        assertEq(account.isValidSignature(HASH, hex"01"), VALID);
-        assertEq(duplicate.isValidSignature(HASH, hex"01"), INVALID);
+        bytes memory query = abi.encodeCall(IAuthenticator.authenticate, (digest, initial.key));
+        bytes32 wrongId = bytes32(uint256(uint160(address(recipient))));
+
+        // Even if keyId changes after registration, a claim has to match the ID originally enrolled.
+        vm.mockCall(address(frameEcdsa), abi.encodeCall(IKeyId.keyId, (initial.key)), abi.encode(wrongId));
+        vm.mockCall(address(frameEcdsa), query, abi.encode(aliceKeyId));
+        assertEq(account.isValidSignature(HASH, _auth(initial)), VALID);
+        bytes[5] memory invalid = [
+            bytes(""),
+            abi.encode(bytes32(0)),
+            abi.encode(wrongId),
+            abi.encodePacked(alice),
+            abi.encode(aliceKeyId, aliceKeyId)
+        ];
+        for (uint256 i; i < invalid.length; ++i) {
+            vm.mockCall(address(frameEcdsa), query, invalid[i]);
+            assertEq(account.isValidSignature(HASH, _auth(initial)), INVALID);
+        }
+        vm.mockCallRevert(address(frameEcdsa), query, abi.encode(aliceKeyId));
+        assertEq(account.isValidSignature(HASH, _auth(initial)), INVALID);
+        assertEq(account.isValidSignature(HASH, _auth(initial, _ecdsa(aliceKey, digest))), VALID);
     }
 
     function test_messageAndUserOpAreIndependentAndPaymentKeepsMessageValid() public {
-        LeanAccountWith4337 account = _create(_single());
+        LeanAccount4337 account = _create(_single());
         PackedUserOperation memory op = _pay(account, 1 ether);
         bytes32 hash = entryPoint.getUserOpHash(op);
-        bytes memory proof = _pack(_ecdsa(aliceKey, account.messageHash(hash)));
-        op.signature = _pack(_ecdsa(aliceKey, hash));
+        bytes memory proof = _auth(_single(), _ecdsa(aliceKey, account.messageHash(hash)));
+        op.signature = _auth(_single(), _ecdsa(aliceKey, hash));
         assertEq(account.isValidSignature(hash, op.signature), INVALID);
         assertEq(_validate(account, hash, proof), 1);
         assertEq(account.isValidSignature(hash, proof), VALID);
@@ -210,61 +184,62 @@ contract ERC1271Test is FrameSetup {
         assertEq(account.isValidSignature(hash, proof), VALID);
     }
 
-    function test_rotationToPqOnlyAcceptsTheRetainedProof() public {
-        LeanSphincsSigner.Key memory key = _key("retained");
-        LeanAccountWith4337 account = _aliceAccount(key);
-        bytes32 digest = account.messageHash(HASH);
-        bytes memory pq = key.sign(digest, 0);
-        bytes memory hybrid = _pack(_ecdsa(aliceKey, digest), pq);
-        assertEq(account.isValidSignature(HASH, hybrid), VALID);
-        assertEq(account.isValidSignature(HASH, _pack(pq)), INVALID);
-
-        Core.Signer[] memory next = _leanSphincsSigners(key.pkSeed, key.pkRoot);
-        bytes[] memory proofs = new bytes[](1);
-        proofs[0] = key.sign(account.setSignersHash(next), 0);
-        vm.prank(address(account));
-        account.setSigners4337(next, proofs);
-
-        assertEq(account.messageHash(HASH), digest);
-        assertEq(account.isValidSignature(HASH, hybrid), INVALID);
-        assertEq(account.isValidSignature(HASH, _pack(pq)), VALID);
-    }
-
     function test_restoringSignerRestoresSignatureValidity() public {
-        LeanAccountWith4337 account = _create(_single());
-        bytes memory proof = _pack(_ecdsa(aliceKey, account.messageHash(HASH)));
+        LeanAccount4337 account = _create(_single());
+        bytes memory proof = _auth(_single(), _ecdsa(aliceKey, account.messageHash(HASH)));
         assertEq(account.isValidSignature(HASH, proof), VALID);
 
         (address bob, uint256 bobKey) = makeAddrAndKey("bob");
-        Core.Signer[] memory next = new Core.Signer[](1);
-        next[0] = _signer(ecdsaVerifier, abi.encodePacked(bob));
-        bytes[] memory proofs = new bytes[](1);
-        proofs[0] = _ecdsa(bobKey, account.setSignersHash(next));
+        IPortableAccountCore.Signer memory next = _signer(ecdsaAuthenticator, abi.encodePacked(bob));
+        bytes memory newProof = _ecdsa(bobKey, account.setSignerHash(next));
         vm.prank(address(account));
-        account.setSigners4337(next, proofs);
+        account.setSigner4337(aliceKeyId, next, newProof);
         assertEq(account.isValidSignature(HASH, proof), INVALID);
 
         next = _single();
-        proofs[0] = _ecdsa(aliceKey, account.setSignersHash(next));
+        newProof = _ecdsa(aliceKey, account.setSignerHash(next));
         vm.prank(address(account));
-        account.setSigners4337(next, proofs);
+        account.setSigner4337(bytes32(uint256(uint160(bob))), next, newProof);
         assertEq(account.isValidSignature(HASH, proof), VALID);
     }
 
-    function test_messageSurvivesFailedMigrationAndRoundTripBetweenLeanWallets() public {
-        LeanAccount account = LeanAccount(payable(factory.create(_single(), 0)));
-        SetupWallet other = new SetupWallet();
+    function test_reservedKeystoreConfigDoesNotAuthorizeMessagesOrTransactions() public {
+        LeanAccount4337 account = _create(_single());
+        (address bob, uint256 bobKey) = makeAddrAndKey("reserved");
+        IPortableAccountCore.Signer memory reserved = _signer(ecdsaAuthenticator, abi.encodePacked(bob));
+        bytes32 id = bytes32(uint256(uint160(bob)));
+        bytes12 config = bytes12(uint96(1));
+        vm.prank(address(account));
+        keystore.addSigner(id, config, address(ecdsaAuthenticator));
+
         bytes32 digest = account.messageHash(HASH);
-        bytes memory proof = _pack(_ecdsa(aliceKey, digest));
+        bytes memory auth = _auth(reserved, _ecdsa(bobKey, digest));
+        (bytes32 authenticated, bytes12 flags) = keystore.authenticate(address(account), digest, auth);
+        assertEq(authenticated, id);
+        assertEq(flags, config);
+        assertEq(account.isValidSignature(HASH, auth), INVALID);
+        assertEq(_validate(account, digest, _auth(reserved, _ecdsa(bobKey, digest))), 1);
+
+        assertEq(account.isValidSignature(HASH, _auth(_single(), _ecdsa(aliceKey, digest))), VALID);
+    }
+
+    function test_messageSurvivesFailedMigrationAndRoundTripBetweenImplementations() public {
+        LeanAccount4337 account = _create(_single());
+        LeanAccount4337 destination = new LeanAccount4337(entryPoint, keystore);
+        PaymentWallet other = new PaymentWallet(entryPoint, keystore);
+        bytes32 digest = account.messageHash(HASH);
+        bytes memory proof = _auth(_single(), _ecdsa(aliceKey, digest));
         vm.startPrank(address(account));
-        vm.expectRevert(Core.SignersChanged.selector);
-        account.migrate(address(other), abi.encodeCall(other.changePolicy, ()));
+        vm.expectRevert(LeanAccount4337.SignerChanged.selector);
+        account.migrate(address(other), _migrationSetup(aliceKeyId, abi.encodeCall(other.addSignerDuringSetup, ())));
         assertEq(account.isValidSignature(HASH, proof), VALID);
-        account.migrate(address(implementation), "");
+        account.migrate(address(destination), "");
+        assertEq(account.implementation(), address(destination));
         assertEq(account.messageHash(HASH), digest);
         assertEq(account.isValidSignature(HASH, proof), VALID);
-        account.migrate(address(initialImplementation), "");
+        account.migrate(address(implementation), "");
         vm.stopPrank();
+        assertEq(account.implementation(), address(implementation));
         assertEq(account.updateNonce(), 2);
         assertEq(account.messageHash(HASH), digest);
         assertEq(account.isValidSignature(HASH, proof), VALID);

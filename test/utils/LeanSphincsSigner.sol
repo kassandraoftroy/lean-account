@@ -75,7 +75,9 @@ library LeanSphincsSigner {
     }
 
     /// The signature of the 40-byte message `m0 || m1`.
-    function sign(Key memory key, bytes32 m0, bytes8 m1) internal pure returns (bytes memory) {
+    /// Keep this test-only code in the library. Inlining the signing loops into wallet tests
+    /// exhausts the Solidity 0.8.33 IR optimizer's stack in tests with several operations.
+    function sign(Key memory key, bytes32 m0, bytes8 m1) public pure returns (bytes memory) {
         Writer memory w = Writer({seed: key.seed, P: key.pkSeed, sig: new bytes(SIG), at: 0});
         (uint256 d, uint256 index) = randomizer(key, w, m0, m1);
         bytes20 M = forsSign(w, d, index);

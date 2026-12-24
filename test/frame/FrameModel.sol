@@ -1,48 +1,21 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.28;
 
-import {IEntryPoint} from "account-abstraction/interfaces/IEntryPoint.sol";
-import {LeanAccountWith4337} from "../../src/LeanAccountWith4337.sol";
-import {LeanAccount} from "../../src/LeanAccount.sol";
-import {LeanAccountBase} from "../../src/LeanAccountBase.sol";
-
-/// @notice Model the EIP-8141 and EIP-7851 instructions used by the accounts. The model
-///         runs PROOF verifiers, answers frame queries, records approvals and tracks pending delegations.
-/// @dev    Tests supply the first 32 bytes of the signing hash and previous frame status. The model omits
-///         transaction encoding, gas accounting, fee settlement and the proof execution environment.
+/// @notice Model transaction-local claims, TXPARAM_SENDER and SETSELFDELEGATE from initcode.
+/// @dev Tests supply the first 32 bytes of the signing hash and run real proof verifiers.
+///      Transaction encoding, fees, native default account execution and gas accounting are out of scope.
 contract FrameModel {
-    uint256 constant APPROVE_PAYMENT = 1;
-    uint256 constant APPROVE_EXECUTION = 2;
-
     uint256 transaction;
-    bool inTransaction;
     address public sender;
     bytes32 public sigHash;
     mapping(bytes32 => bool) claims;
+    mapping(address => address) public pendingDelegate;
 
-    /// The approval scope in the flags of the VERIFY frame that runs.
-    uint256 public allowedScope;
-    bool public senderApproved;
-    address public payer;
-
-    uint256 verifyIndex;
-    uint256 currentIndex;
-    address previousTarget;
-    uint256 previousStatus;
-
-    /// The transaction is invalid.
     error Invalid(string why);
-    /// APPROVE reverts.
-    error ApproveReverts(string why);
 
     function begin(address sender_, bytes32 sigHash_) external {
         transaction++;
-        verifyIndex = 0;
-        previousTarget = address(0);
-        previousStatus = 0;
         (sender, sigHash) = (sender_, sigHash_);
-        inTransaction = true;
-        (allowedScope, senderApproved, payer) = (0, false, address(0));
     }
 
     /// Give the synthetic transaction hash a nonzero tail to distinguish it from a zero-padded app digest.
@@ -83,41 +56,18 @@ contract FrameModel {
         if (keccak256(message) == keccak256(signingHash)) {
             claims[keccak256(abi.encode(transaction, verifier, _claim(key, zero)))] = true;
         }
-        verifyIndex++;
     }
 
-    /// Place the guard after VERIFY and an update, reporting that update's target and outcome.
-    function beginGuard(address target, bool updated) external {
-        currentIndex = verifyIndex + 2;
-        previousTarget = target;
-        previousStatus = updated ? 1 : 0;
-    }
-
-    /// Decode the same helper inputs the account sends to FrameHelper.yul.
+    /// Decode the inputs the factory and authenticators send to FrameHelper.yul.
     function instruction(bytes calldata input) external view returns (bytes32) {
         uint8 op = uint8(input[0]);
         uint256 param = uint256(bytes32(input[1:33]));
-        if (op == 1) {
-            require(param == 0x0a, Invalid("unsupported TXPARAM"));
-            return bytes32(currentIndex);
-        }
+        if (op == 1 && param == 0x02) return bytes32(uint256(uint160(sender)));
         if (op == 3) {
             // Only exact, well-formed claims can be present, including both length bytes.
             return claims[keccak256(abi.encode(transaction, param, input[33:]))] ? bytes32(uint256(1)) : bytes32(0);
         }
-        uint256 index = uint256(bytes32(input[33:65]));
-        if (op == 2 && index == verifyIndex && param == 6) return bytes32(allowedScope);
-        if (op == 2 && index + 1 == currentIndex) {
-            if (param == 0) return bytes32(uint256(uint160(previousTarget)));
-            if (param == 5) return bytes32(previousStatus);
-        }
         revert Invalid("unknown Frame instruction");
-    }
-
-    /// The flags of the VERIFY frame about to run.
-    function verifyFrame(uint256 flags) external {
-        currentIndex = verifyIndex;
-        allowedScope = flags & 3;
     }
 
     /// Query a 32-byte message, including the transaction alias.
@@ -125,42 +75,14 @@ contract FrameModel {
         return claims[keccak256(abi.encode(transaction, verifier, _claim(key, abi.encodePacked(message))))];
     }
 
-    /// SETSELFDELEGATE of EIP-7851, by the account (the caller): records the delegation the account will have when
-    /// the frame ends, with ECDSA disabled. The instruction ends the call. (The
-    /// protocol also halts in a static context and in an account that is not a delegated EOA: not modelled.)
-    mapping(address => address) public pendingDelegate;
-
+    /// For the factory path the caller must be the account under construction.
     function setSelfDelegate(address delegate) external {
-        require(inTransaction, Invalid("SETSELFDELEGATE outside a transaction of the model"));
-        require(delegate != address(0) && !refuseDelegation, LeanAccountBase.FrameInstructionFailed());
+        require(msg.sender == sender && msg.sender.code.length == 0, Invalid("expected sender initcode"));
+        require(delegate != address(0), Invalid("zero delegate"));
         pendingDelegate[msg.sender] = delegate;
-    }
-
-    /// For the tests: SETSELFDELEGATE halts whatever the address.
-    bool public refuseDelegation;
-
-    function setRefuseDelegation(bool refuse) external {
-        refuseDelegation = refuse;
-    }
-
-    /// APPROVE, by the account that runs the frame (the caller: the frame's target).
-    function approve(uint256 scope) external {
-        address target = msg.sender;
-        require(scope != 0 && scope & ~allowedScope == 0, ApproveReverts("the frame's flags do not allow this scope"));
-        if (scope & APPROVE_EXECUTION != 0) {
-            require(!senderApproved, ApproveReverts("the sender has approved already"));
-            require(target == sender, ApproveReverts("only the sender approves execution"));
-        }
-        if (scope & APPROVE_PAYMENT != 0) {
-            require(payer == address(0), ApproveReverts("a payer has approved already"));
-            require(senderApproved || scope & APPROVE_EXECUTION != 0, ApproveReverts("the sender has not approved"));
-            payer = target;
-        }
-        if (scope & APPROVE_EXECUTION != 0) senderApproved = true;
     }
 }
 
-/// Keep the factory, proxy and LeanAccount unchanged. Only the Frame instructions are modeled.
 contract ModeledFrameHelper {
     FrameModel immutable MODEL;
 
@@ -169,62 +91,11 @@ contract ModeledFrameHelper {
     }
 
     fallback(bytes calldata input) external returns (bytes memory) {
-        if (uint8(input[0]) == 4) {
-            MODEL.approve(uint256(bytes32(input[1:33])));
-            return "";
-        }
         if (uint8(input[0]) == 5) {
             MODEL.setSelfDelegate(address(uint160(uint256(bytes32(input[1:33])))));
             return "";
         }
         return abi.encode(MODEL.instruction(input));
-    }
-}
-
-/// @notice The account's real storage and validation logic with modeled Frames instructions.
-contract LeanAccountHarness is LeanAccount {
-    FrameModel immutable MODEL;
-
-    constructor(Signer[] memory initialSigners, address frameHelper_, FrameModel model)
-        LeanAccount(initialSigners, frameHelper_)
-    {
-        MODEL = model;
-    }
-
-    function _instruction(bytes memory input) internal view override returns (bytes32) {
-        return MODEL.instruction(input);
-    }
-
-    function _approve(uint256 scope) internal override {
-        MODEL.approve(scope);
-    }
-
-    function _setSelfDelegate(address delegate) internal override {
-        MODEL.setSelfDelegate(delegate);
-    }
-}
-
-/// @notice LeanAccountWith4337 with its instructions of EIP-8141 and EIP-7851 answered by a FrameModel. Everything
-///         else is the contract's own code.
-contract LeanAccountWith4337Harness is LeanAccountWith4337 {
-    FrameModel immutable MODEL;
-
-    constructor(IEntryPoint entryPoint_, address frameHelper_, FrameModel model)
-        LeanAccountWith4337(entryPoint_, frameHelper_)
-    {
-        MODEL = model;
-    }
-
-    function _instruction(bytes memory input) internal view override returns (bytes32) {
-        return MODEL.instruction(input);
-    }
-
-    function _approve(uint256 scope) internal override {
-        MODEL.approve(scope);
-    }
-
-    function _setSelfDelegate(address delegate) internal override {
-        MODEL.setSelfDelegate(delegate);
     }
 }
 
