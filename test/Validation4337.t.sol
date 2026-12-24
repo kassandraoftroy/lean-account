@@ -330,11 +330,12 @@ contract Validation4337Test is Setup {
         LeanAccount4337 account = LeanAccount4337(payable(alice));
         vm.deal(alice, 1 ether);
         IPortableAccountCore.Signer memory initial = _owner(alice);
-        vm.prank(alice);
-        account.initialize4337(initial);
+        bytes memory proof = _ecdsa(aliceKey, implementation.sponsoredSetupHash(alice, initial));
+        vm.prank(address(entryPoint.senderCreator()));
+        account.initializeSponsored4337(initial, proof);
         PackedUserOperation memory op = _op(alice, "", "");
         _sign(op, abi.encodePacked(address(implementation)));
-        _expectRejection(0, abi.encodeWithSelector(LeanAccount4337.InvalidUpdate.selector));
+        _expectRejection(0, abi.encodeWithSelector(LeanAccount4337.NotPortableAccount.selector));
         _handle(op);
         assertEq(account.updateNonce(), 0);
         _assertSigner(account, initial);

@@ -113,6 +113,8 @@ cover both factors. The [Frame tests](test/frame/Frames.t.sol) cover proof selec
 Call `factory.getAddress(initial, index)` before funding. Use the same initial signer and index to deploy.
 Both prediction and initialization check the key. An absent authenticator, empty key, failed call, malformed
 reply or zero ID stops the operation. The factory has no privileged list of authenticators.
+Prediction and both deployment routes reject encoded CREATE2 initcode larger than the
+[EIP-3860](https://eips.ethereum.org/EIPS/eip-3860) limit of 49,152 bytes.
 
 ```solidity
 IPortableAccountCore.Signer memory initial = IPortableAccountCore.Signer(authenticator, publicKey);
@@ -243,10 +245,12 @@ validation updates for the account in that transaction. See [the update tests](t
 
 ### Delegated EOAs
 
-An existing EOA can delegate directly to the implementation. For EIP-7702 use a self-call to
-`initialize4337(initial)` or [sponsored initialization](test/SponsoredSetup.t.sol) via the ERC-4337
-`0x7702` path. The EOA separately signs `sponsoredSetupHash(account, initial)` and the incoming signer
-authorizes the UserOperation. The original ECDSA key retains control while it can redelegate the account.
+An existing EOA can delegate directly to the implementation. Both self-funded and sponsored
+[EIP-7702 setup](test/SponsoredSetup.t.sol) use the ERC-4337 `0x7702` path. The EOA separately signs
+`sponsoredSetupHash(account, initial)` and the incoming signer authorizes the UserOperation.
+Only EntryPoint's `SenderCreator` can call `initializeSponsored4337(initial, authorization)`.
+The paymaster is optional. The factory uses `initialize4337(initial)` only during construction.
+The original ECDSA key retains control while it can redelegate the account.
 The [sponsored setup tests](test/SponsoredSetup.t.sol) measure 7,840 bytes for hybrid setup alone
 and 8,128 bytes for leanSPHINCS-only setup with a first action.
 
@@ -261,6 +265,7 @@ Build settings, source metadata and dependency versions affect deterministic add
 git submodule update --init --recursive
 forge test
 forge test --isolate -vv
+python3 -m unittest discover -s test -p 'test_*.py'
 python3 script/kat.py --check
 
 # Only needed to reproduce the checked-in Frames helper and proof verifier
@@ -292,6 +297,16 @@ Verify the deterministic deployer, EntryPoint and deployed code independently on
 UniversalAccountFactory address and supply `RPC_URL` and a disposable funded `PRIVATE_KEY`.
 It stores test keys in `script/.e2e.json` or `E2E_STATE`. Use a fresh state file for this build
 and keep any older keys.
+
+The demo budgets for the remaining operations at the current fee quote and credits the
+EntryPoint deposit toward gas. Automatic top-ups are capped at 0.003 ETH for the wallet
+per run and 0.002 ETH for the relay per transaction. Override these caps in wei with
+`E2E_MAX_TOPUP_WEI` and `E2E_MAX_RELAY_WEI`.
+
+The demo reserves nonces 0 through 2 on nonce key zero. It records progress alongside the
+key file, scoped by chain ID and account address. Restart with the same settings to resume
+after a confirmed step. If the receipt, nonce or active key is uncertain, it stops.
+Use a new `DEPLOYMENT_NONCE` to run the demo again at a fresh address.
 
 ## License
 

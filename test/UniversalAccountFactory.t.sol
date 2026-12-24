@@ -19,12 +19,15 @@ contract ExpensiveRegistration is IKeyId {
 }
 
 contract UniversalAccountFactoryTest is Setup {
+    function _deploymentCode(IPortableAccountCore.Signer memory initial) private view returns (bytes memory) {
+        bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
+        return
+            abi.encodePacked(type(UniversalAccountDeployment).creationCode, abi.encode(address(implementation), init));
+    }
+
     function test_addressCommitsToImplementationAuthenticatorKeyAndIndex() public {
         IPortableAccountCore.Signer memory initial = _signer(ecdsaAuthenticator, abi.encodePacked(alice));
-        bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
-        bytes32 hash = keccak256(
-            abi.encodePacked(type(UniversalAccountDeployment).creationCode, abi.encode(address(implementation), init))
-        );
+        bytes32 hash = keccak256(_deploymentCode(initial));
         address predicted = factory.getAddress(initial, 22);
         assertEq(predicted, Create2.computeAddress(bytes32(uint256(22)), hash, address(factory)));
         assertNotEq(predicted, factory.getAddress(initial, 23));
@@ -39,6 +42,28 @@ contract UniversalAccountFactoryTest is Setup {
         assertEq(factory.createAccount(initial, 22), predicted);
         vm.stopPrank();
         _assertSigner(LeanAccount4337(payable(predicted)), initial);
+    }
+
+    function test_initCodeLimitAppliesToPredictionAndBothDeploymentRoutes() public {
+        IPortableAccountCore.Signer memory initial = _signer(IAuthenticator(address(new ExpensiveRegistration())), "");
+        // ABI encoding rounds the key up to whole words. Use the largest key that fits this build.
+        uint256 maxKey = (49_152 - _deploymentCode(initial).length) / 32 * 32;
+        initial.key = new bytes(maxKey);
+        address predicted = factory.getAddress(initial, 0);
+        vm.prank(address(entryPoint.senderCreator()));
+        assertEq(factory.createAccount(initial, 0), predicted);
+
+        initial.key = new bytes(maxKey + 1);
+        bytes memory err =
+            abi.encodeWithSelector(UniversalAccountFactory.InitCodeTooLarge.selector, _deploymentCode(initial).length);
+        vm.expectRevert(err);
+        factory.getAddress(initial, 0);
+        vm.prank(address(entryPoint.senderCreator()));
+        vm.expectRevert(err);
+        factory.createAccount(initial, 0);
+        vm.prank(address(0xaa));
+        vm.expectRevert(err);
+        factory.createAccount(initial, 0);
     }
 
     function test_proxyRouteNeverCallsTheHelperOrExposesFrameMethods() public {

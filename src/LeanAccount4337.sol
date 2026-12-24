@@ -15,11 +15,11 @@ import {TransientSlot} from "@openzeppelin/contracts/utils/TransientSlot.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {IAuthenticator} from "./interfaces/IAuthenticator.sol";
+import {IKeyId} from "./interfaces/IKeyId.sol";
 import {IKeystore} from "./interfaces/IKeystore.sol";
 import {Keystore} from "./Keystore.sol";
 import {IExecution4337} from "./interfaces/IExecution4337.sol";
 import {IPortableAccountClassic} from "./interfaces/IPortableAccountClassic.sol";
-import {SignerValidation} from "./libraries/SignerValidation.sol";
 
 /// @notice ERC-4337 wallet with ERC-1271 signatures and full keys in the EIP-8571 Keystore.
 contract LeanAccount4337 is IPortableAccountClassic, IAccount, ERC7821, IExecution4337, IERC1271, TokenCallbackHandler {
@@ -104,9 +104,17 @@ contract LeanAccount4337 is IPortableAccountClassic, IAccount, ERC7821, IExecuti
     }
 
     function _checkSigner(Signer memory next) private view returns (bytes32 id) {
-        require(address(next.authenticator).code.length != 0, NotAnAuthenticator(next.authenticator));
-        id = SignerValidation.keyId(next);
-        require(id != 0, InvalidKey(next.authenticator, next.key));
+        IAuthenticator authenticator = next.authenticator;
+        require(address(authenticator).code.length != 0, NotAnAuthenticator(authenticator));
+        if (next.key.length != 0) {
+            bytes memory input = abi.encodeCall(IKeyId.keyId, (next.key));
+            // Forward available gas, but copy at most one word and accept only an exact 32-byte reply.
+            assembly ("memory-safe") {
+                let ok := staticcall(gas(), authenticator, add(input, 32), mload(input), 0, 32)
+                if and(ok, eq(returndatasize(), 32)) { id := mload(0) }
+            }
+        }
+        require(id != 0, InvalidKey(authenticator, next.key));
     }
 
     /// @dev Add first. The Keystore never allows removing the last full key.
@@ -141,23 +149,19 @@ contract LeanAccount4337 is IPortableAccountClassic, IAccount, ERC7821, IExecuti
 
     // ERC-4337
 
-    /// @notice Enroll during creation or through an EIP-7702 self-call.
+    /// @notice Enroll during account creation, before runtime code is installed.
     function initialize4337(Signer calldata initial) external {
         _requireUninitialized();
-        require(address(this).code.length == 0 || (msg.sender == address(this) && _is7702()), NotInitializer());
+        require(address(this).code.length == 0, NotInitializer());
         _addSigner(initial);
     }
 
-    function _is7702() private view returns (bool) {
-        return address(this).codehash == keccak256(abi.encodePacked(hex"ef0100", IMPLEMENTATION));
-    }
-
-    /// @notice EIP-7702 setup via a sponsored UserOperation. The delegation authorizes code only.
+    /// @notice EIP-7702 setup through SenderCreator, with or without a paymaster.
     ///         The EOA separately signs the initial policy. The incoming signer authorizes the UserOperation.
     function initializeSponsored4337(Signer calldata initial, bytes calldata authorization) external {
         _requireUninitialized();
         require(msg.sender == senderCreator, NotInitializer());
-        require(_is7702(), NotInitializer());
+        require(address(this).codehash == keccak256(abi.encodePacked(hex"ef0100", IMPLEMENTATION)), NotInitializer());
         (address recovered, ECDSA.RecoverError err,) =
             ECDSA.tryRecoverCalldata(sponsoredSetupHash(address(this), initial), authorization);
         require(err == ECDSA.RecoverError.NoError && recovered == address(this), InvalidProof());
@@ -291,10 +295,7 @@ contract LeanAccount4337 is IPortableAccountClassic, IAccount, ERC7821, IExecuti
             require(target != address(0), InvalidUpdate());
         }
 
-        if (target != address(0)) {
-            require(_isProxy(), InvalidUpdate());
-            _migrate(target, update[:0]);
-        }
+        if (target != address(0)) _migrate(target, update[:0]);
         if (application.length != 0) {
             address destination = target == address(0) ? IMPLEMENTATION : target;
             require(

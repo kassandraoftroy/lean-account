@@ -19,6 +19,8 @@ lib/lean-sphincs/evm/sphincs.py (key generation can take several minutes).
     FIRST_WALLET               optional trusted implementation using the same Keystore. Deploy, install it and stop.
     BUNDLER_URL                optional ERC-4337 bundler
     E2E_STATE                  optional file of keys, reusable across account indices
+    E2E_MAX_TOPUP_WEI          optional wallet funding cap per run (default 0.003 ETH)
+    E2E_MAX_RELAY_WEI          optional relay funding cap per transaction (default 0.002 ETH)
     RECIPIENT                  optional payment recipient (defaults to the address of PRIVATE_KEY)
 
 Both throwaway account keys and the relay key are saved in script/.e2e.json before use.
@@ -27,6 +29,7 @@ Choose a fresh E2E_STATE path if you have an older state file. Needs Foundry's `
 
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -49,7 +52,14 @@ STATE_PROFILE = f"universal-account:keystore:leanSPHINCS:160-v1:{LEAN_SPHINCS}"
 OP = "(address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes)"
 BATCH_MODE = "0x01" + "00" * 31  # ERC-7821 atomic batch without opData
 USER_OPERATION_EVENT = "0x49628fd1471006c1482da88028e9ce4dbb080b815c9b0344d39e5a8e6ec1419f"
-GWEI = 10**9
+PRIORITY_FEE = 10**8
+PAYMENT = 10**14
+# Verification, pre-verification and call gas, then ETH sent by the account in wei.
+DEPLOY_AND_PAY = (499_999, 450_000, 150_000, PAYMENT)
+ROTATE = (900_000, 750_000, 30_000, 0)
+PAY = (400_000, 450_000, 150_000, PAYMENT)
+INSTALL = (499_999, 450_000, 30_000, 0)
+DEMO = (DEPLOY_AND_PAY, ROTATE, PAY)
 
 
 def cast(*args):
@@ -116,6 +126,8 @@ class Account:
             sys.exit("rotation requires a different key")
         self.address = call(FACTORY, "getAddress((address,bytes),uint256)(address)",
                             self.initial.record, DEPLOYMENT_NONCE)
+        chain = cast("chain-id", "--rpc-url", RPC)
+        self.progress = Path(f"{STATE}.{chain}.{self.address.lower()}.json")
 
     def active_signer(self):
         code = cast("code", self.address, "--rpc-url", RPC)
@@ -138,19 +150,13 @@ class Account:
                 return signer
         sys.exit("the active signer does not match the saved keys")
 
-    def operation(self, signer, call_data, max_fee, priority_fee, update=b"", deploy=False):
-        """A signed user operation at the account's next nonce, as the tuple `cast` takes and as a bundler takes it."""
-        nonce = int(call(self.entry_point, "getNonce(address,uint192)(uint256)", self.address, "0").split()[0])
-        # A BL01 update has a 20-byte migration target followed by an optional rotation.
-        if len(update) > 20:
-            verification_gas, pre_verification_gas = 900_000, 750_000
-        else:
-            verification_gas = 499_999 if deploy or update else 400_000
-            pre_verification_gas = 450_000
-        call_gas = 30_000 if call_data == "0x" else 150_000
+    def operation(self, signer, call_data, max_fee, nonce, step, update):
+        """Return the same operation as a packed tuple for cast and as fields for a bundler."""
+        deploy = nonce == 0
+        verification_gas, pre_verification_gas, call_gas, _ = step
         fields = dict(sender=self.address, nonce=hex(nonce), callData=call_data, callGasLimit=hex(call_gas),
                       verificationGasLimit=hex(verification_gas), preVerificationGas=hex(pre_verification_gas),
-                      maxFeePerGas=hex(max_fee), maxPriorityFeePerGas=hex(priority_fee))
+                      maxFeePerGas=hex(max_fee), maxPriorityFeePerGas=hex(PRIORITY_FEE))
         # The EntryPoint hashes factory || factoryData. The bundler expects those two fields separately.
         init_code = "0x"
         if deploy:
@@ -162,7 +168,7 @@ class Account:
         def packed(signature):
             return "(%s,%d,%s,%s,%s,%d,%s,0x,%s)" % (self.address, nonce, init_code, call_data,
                                                       word(verification_gas, call_gas), pre_verification_gas,
-                                                      word(priority_fee, max_fee), signature)
+                                                      word(PRIORITY_FEE, max_fee), signature)
 
         user_op_hash = call(self.entry_point, "getUserOpHash(%s)(bytes32)" % OP, packed("0x"))
         digest, prefix = user_op_hash, b""
@@ -178,21 +184,65 @@ class Account:
         return user_op_hash, packed(fields["signature"]), fields
 
 
-def send(account, signer, what, call_data, update=b"", deploy=False):
-    base_fee = int(cast("basefee", "--rpc-url", RPC))
-    priority_fee = GWEI // 10
-    max_fee = 2 * base_fee + priority_fee
+def fund(address, required, cap):
+    shortfall = required - int(cast("balance", address, "--rpc-url", RPC))
+    if shortfall > cap:
+        sys.exit(f"{address} needs {shortfall} more wei, above the {cap} wei automatic funding cap")
+    if shortfall > 0:
+        cast("send", address, "--value", str(shortfall), "--private-key", FUNDER_KEY, "--rpc-url", RPC)
+        print(f"funded {address} with {shortfall} wei")
+
+
+def wallet_budget(steps, max_fee, deposit):
+    # EntryPoint deposits can cover gas but cannot fund either ETH payment.
+    prefund = sum(verification + pre + execution for verification, pre, execution, _ in steps) * max_fee
+    payments = sum(value for _, _, _, value in steps)
+    return max(0, prefund - deposit) + payments
+
+
+def next_step(account):
+    """Reconcile the last submitted operation before signing anything else."""
+    nonce = int(call(account.entry_point, "getNonce(address,uint192)(uint256)", account.address, "0").split()[0])
+    if not account.progress.exists():
+        if nonce != 0:
+            sys.exit("This account has prior activity but no demo receipt. Check its history before continuing.")
+        return 0
+    last = json.loads(account.progress.read_text())
+    if nonce != last["nonce"] + 1:
+        sys.exit(f"Unconfirmed operation or unexpected nonce. Check {last['hash']} before retrying.")
+    tx = last.get("tx")
+    if not tx:
+        # A timeout may have occurred after submission but before we saved the transaction hash.
+        query = dict(address=account.entry_point, topics=[USER_OPERATION_EVENT, last["hash"]], fromBlock=last["block"])
+        logs = json.loads(cast("rpc", "eth_getLogs", json.dumps(query), "--rpc-url", RPC))
+        if len(logs) != 1:
+            sys.exit(f"Cannot confirm {last['hash']}. Check its receipt before continuing.")
+        tx = logs[0]["transactionHash"]
+    check_receipt(account, tx, last)
+    return nonce
+
+
+def send(account, signer, what, call_data, nonce, step, max_fee, update=b""):
     print("\n%s\n  signing..." % what, flush=True)
-    user_op_hash, packed, fields = account.operation(signer, call_data, max_fee, priority_fee, update, deploy)
+    user_op_hash, packed, fields = account.operation(signer, call_data, max_fee, nonce, step, update)
     print("  userOpHash %s, signature %d bytes" % (user_op_hash, len(fields["signature"]) // 2 - 1))
     relay = account.relay
     # a call of handleOps first: it reverts with the EntryPoint's reason if the operation is not valid
     call(account.entry_point, "handleOps(%s[],address)" % OP, "[%s]" % packed, relay, "--from", relay)
 
+    # Save the operation before submission. Never rewrite the key file.
+    record = dict(nonce=nonce, hash=user_op_hash, block=hex(int(cast("block-number", "--rpc-url", RPC))))
     tx = None
     if BUNDLER:
+        previous = account.progress.read_text() if account.progress.exists() else None
+        account.progress.write_text(json.dumps(record))
         answer = rpc(BUNDLER, "eth_sendUserOperation", [fields, account.entry_point])
         if "error" in answer:
+            # A rejected submission may still fail the relay's funding check below.
+            if previous is None:
+                account.progress.unlink()
+            else:
+                account.progress.write_text(previous)
             print("  the bundler refuses it: %s" % json.dumps(answer["error"])[:400])
         else:
             print("  accepted by the bundler; waiting for it to be included...", flush=True)
@@ -206,26 +256,36 @@ def send(account, signer, what, call_data, update=b"", deploy=False):
             else:
                 sys.exit("  the bundler did not include it in five minutes")
     if tx is None:
-        if int(cast("balance", relay, "--rpc-url", RPC)) < 10**15:
-            cast("send", relay, "--value", "2000000000000000", "--private-key", FUNDER_KEY, "--rpc-url", RPC)
         gas = int(cast("estimate", account.entry_point, "handleOps(%s[],address)" % OP, "[%s]" % packed, relay,
-                       "--from", relay, "--rpc-url", RPC))
+                       "--from", relay, "--rpc-url", RPC)) * 13 // 10
+        fund(relay, gas * max_fee, int(os.environ.get("E2E_MAX_RELAY_WEI", 2 * 10**15)))
+        account.progress.write_text(json.dumps(record))
         out = cast("send", account.entry_point, "handleOps(%s[],address)" % OP, "[%s]" % packed, relay,
-                   "--private-key", account.relay_key, "--rpc-url", RPC, "--gas-limit", str(gas * 13 // 10), "--json")
+                   "--private-key", account.relay_key, "--rpc-url", RPC, "--gas-limit", str(gas),
+                   "--gas-price", str(max_fee), "--priority-gas-price", str(PRIORITY_FEE), "--json")
         tx = json.loads(out)["transactionHash"]
         print("  sent by handleOps from %s" % relay)
 
+    check_receipt(account, tx, record)
+    account.progress.write_text(json.dumps(dict(record, tx=tx)))
+
+
+def check_receipt(account, tx, record):
     receipt = json.loads(cast("receipt", tx, "--rpc-url", RPC, "--json"))
+    sender = "0x" + account.address[2:].lower().zfill(64)
     events = [log for log in receipt["logs"] if log["address"].lower() == account.entry_point.lower()
-              and log["topics"][:2] == [USER_OPERATION_EVENT, user_op_hash]]
-    assert int(receipt["status"], 16) == 1 and len(events) == 1, "the transaction has no event of this user operation"
+              and log["topics"][:3] == [USER_OPERATION_EVENT, record["hash"], sender]]
+    if int(receipt["status"], 16) != 1 or len(events) != 1:
+        sys.exit("the transaction has no confirmed event for this user operation")
     data = bytes.fromhex(events[0]["data"][2:])
+    if len(data) != 128 or int.from_bytes(data[:32], "big") != record["nonce"]:
+        sys.exit("unexpected UserOperationEvent data or nonce")
     success, gas_used = int.from_bytes(data[32:64], "big"), int.from_bytes(data[96:128], "big")
     print("  transaction %s (block %d, %d gas)" % (tx, int(receipt["blockNumber"], 16), int(receipt["gasUsed"], 16)))
     cost = int.from_bytes(data[64:96], "big")
     print("  UserOperationEvent: success %s, %d gas charged to the account (%d wei)" % (bool(success), gas_used, cost))
-    assert success, "the call of the user operation reverted"
-    return tx
+    if success != 1:
+        sys.exit("the call of the user operation reverted")
 
 
 def main():
@@ -255,15 +315,22 @@ def main():
         if call(target, "keystore()(address)").lower() != account.keystore.lower():
             sys.exit("FIRST_WALLET uses a different Keystore")
 
-    balance = int(cast("balance", account.address, "--rpc-url", RPC))
-    if balance < 2 * 10**15:
-        cast("send", account.address, "--value", "3000000000000000", "--private-key", FUNDER_KEY, "--rpc-url", RPC)
-        print("funded with 0.003 ether")
+    step = next_step(account)
+    expected_signers = (None, account.initial, account.next, account.next)
+    if step > len(DEMO) or current is not expected_signers[step]:
+        sys.exit("the account state does not match the demo step")
+    if step == len(DEMO):
+        print("Both payments and rotation already completed. Use a new DEPLOYMENT_NONCE for another run.")
+        return
+    max_fee = 2 * int(cast("basefee", "--rpc-url", RPC)) + PRIORITY_FEE
+    deposit = int(call(account.entry_point, "balanceOf(address)(uint256)", account.address).split()[0])
+    required = wallet_budget((INSTALL,) if target else DEMO[step:], max_fee, deposit)
+    fund(account.address, required, int(os.environ.get("E2E_MAX_TOPUP_WEI", 3 * 10**15)))
 
     if target:
         # A portable wallet may have its own execution and rotation interfaces.
-        send(account, account.initial, "deploy and install " + target, "0x",
-             update=bytes.fromhex(target[2:]), deploy=True)
+        send(account, account.initial, "deploy and install " + target, "0x", 0, INSTALL, max_fee,
+             update=bytes.fromhex(target[2:]))
         installed = cast("implementation", account.address, "--rpc-url", RPC)
         if installed.lower() != target.lower():
             sys.exit("unexpected ERC-1967 implementation after deployment")
@@ -273,24 +340,24 @@ def main():
         return
 
     recipient = os.environ.get("RECIPIENT") or funder
-    calls = cast("abi-encode", "batch((address,uint256,bytes)[])", "[(%s,100000000000000,0x)]" % recipient)
+    calls = cast("abi-encode", "batch((address,uint256,bytes)[])", f"[({recipient},{PAYMENT},0x)]")
     pay = cast("calldata", "execute(bytes32,bytes)", BATCH_MODE, calls)
-    if current is not account.next:
-        action = "deployment and first payment" if current is None else "payment from the deployed account"
-        send(account, account.initial, "1. " + action, pay, deploy=current is None)
+    if step == 0:
+        send(account, account.initial, "1. deployment and first payment", pay, 0, DEPLOY_AND_PAY, max_fee)
         if account.active_signer() is not account.initial:
             sys.exit("unexpected signer after first payment")
 
+    if step <= 1:
         # The current key signs the update including the new key's proof.
         digest = call(account.address, "setSignerHash((address,bytes))(bytes32)", account.next.record)
         proof = account.next.sign(digest)
         rotate = cast("abi-encode", "rotate((address,bytes),bytes)", account.next.record, "0x" + proof.hex())
         # A zero migration target keeps the current implementation.
-        send(account, account.initial, "2. rotate the leanSPHINCS key", "0x",
+        send(account, account.initial, "2. rotate the leanSPHINCS key", "0x", 1, ROTATE, max_fee,
              update=bytes(20) + bytes.fromhex(rotate[2:]))
         if account.active_signer() is not account.next:
             sys.exit("rotation did not activate the next key")
-    send(account, account.next, "3. a payment of 0.0001 ether with the new key", pay)
+    send(account, account.next, "3. a payment of 0.0001 ether with the new key", pay, 2, PAY, max_fee)
     print("\nthe active signer is %s" % account.next.record)
 
 

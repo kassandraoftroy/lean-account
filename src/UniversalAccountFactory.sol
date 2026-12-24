@@ -16,6 +16,7 @@ contract UniversalAccountFactory {
     LeanAccount4337 public immutable implementation;
     address private immutable SENDER_CREATOR;
     address private constant FRAME_ENTRY_POINT = address(0xaa);
+    uint256 private constant MAX_INITCODE_SIZE = 49_152; // EIP-3860
     address public constant DEFAULT_ACCOUNT = address(0x8141);
     address public immutable frameHelper;
 
@@ -29,6 +30,7 @@ contract UniversalAccountFactory {
     error WrongFrameSender();
     error AlreadyDeployed();
     error DelegationFailed();
+    error InitCodeTooLarge(uint256 size);
 
     constructor(LeanAccount4337 implementation_, address frameHelper_) {
         implementation = implementation_;
@@ -86,10 +88,11 @@ contract UniversalAccountFactory {
         emit AccountCreated(account);
     }
 
-    function _initCode(IPortableAccountCore.Signer calldata initial) private view returns (bytes memory) {
+    function _initCode(IPortableAccountCore.Signer calldata initial) private view returns (bytes memory code) {
         bytes memory init = abi.encodeCall(LeanAccount4337.initialize4337, (initial));
-        return
+        code =
             abi.encodePacked(type(UniversalAccountDeployment).creationCode, abi.encode(address(implementation), init));
+        require(code.length <= MAX_INITCODE_SIZE, InitCodeTooLarge(code.length));
     }
 }
 

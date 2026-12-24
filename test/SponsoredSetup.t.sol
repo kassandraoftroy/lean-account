@@ -105,12 +105,12 @@ contract SponsoredSetupTest is Setup {
         _assertSigner(LeanAccount4337(payable(alice)), signer);
     }
 
-    function test_delegatedEoaCanInitializeItselfOnceAndPay() public {
+    function test_delegatedEoaCanSelfFundSetupAndFirstPaymentThroughSenderCreator() public {
         LeanSphincsSigner.Key memory key = _key("alice");
         IPortableAccountCore.Signer memory initial = _leanSphincsSigner(key.pkSeed, key.pkRoot);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
         LeanAccount4337 account = LeanAccount4337(payable(alice));
-        address[3] memory callers = [address(this), address(factory), address(entryPoint)];
+        address[4] memory callers = [address(this), address(factory), address(entryPoint), alice];
         for (uint256 i; i < callers.length; ++i) {
             vm.prank(callers[i]);
             vm.expectRevert(LeanAccount4337.NotInitializer.selector);
@@ -118,19 +118,16 @@ contract SponsoredSetupTest is Setup {
         }
         _assertNoSigner(alice);
 
-        vm.expectEmit(address(keystore));
-        emit IKeystore.SignerAdded(alice, keccak256(initial.key), address(leanSphincsAuthenticator), 0);
-        vm.prank(alice, alice);
-        account.initialize4337(initial);
-        _assertSigner(account, initial);
-        vm.prank(alice, alice);
-        vm.expectRevert(LeanAccount4337.AlreadyInitialized.selector);
-        account.initialize4337(initial);
-
         vm.deal(alice, 2 ether);
         PackedUserOperation memory op = _pay(account, 1 ether);
+        bytes memory init = abi.encodeCall(account.initializeSponsored4337, (initial, _setupProof(initial)));
+        op.initCode = abi.encodePacked(bytes20(hex"7702"), init);
         op.signature = _auth(initial, key.sign(entryPoint.getUserOpHash(op), 0));
+        vm.expectEmit(address(keystore));
+        emit IKeystore.SignerAdded(alice, keccak256(initial.key), address(leanSphincsAuthenticator), 0);
         _handle(op);
+        _assertSigner(account, initial);
+        assertLt(alice.balance, 1 ether);
         assertEq(recipient.balance, 1 ether);
     }
 
@@ -208,6 +205,9 @@ contract SponsoredSetupTest is Setup {
         IPortableAccountCore.Signer memory signer = _signer(ecdsaAuthenticator, abi.encodePacked(alice));
         bytes memory authorization = _setupProof(signer);
         vm.signAndAttachDelegation(address(implementation), aliceKey);
+        vm.expectRevert(LeanAccount4337.NotInitializer.selector);
+        LeanAccount4337(payable(alice)).initializeSponsored4337(signer, authorization);
+        vm.prank(alice, alice);
         vm.expectRevert(LeanAccount4337.NotInitializer.selector);
         LeanAccount4337(payable(alice)).initializeSponsored4337(signer, authorization);
     }
