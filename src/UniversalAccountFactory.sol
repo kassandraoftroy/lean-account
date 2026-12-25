@@ -7,17 +7,16 @@ import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
 import {IPortableAccountCore} from "./interfaces/IPortableAccountCore.sol";
 import {LeanAccount4337} from "./LeanAccount4337.sol";
+import {DefaultAccount} from "./libraries/DefaultAccount.sol";
 import {FrameCode} from "./libraries/FrameCode.sol";
 
-/// @notice Experimental cross-chain pair: ERC-4337 proxy or native default account.
-/// @dev Assumes the default account reads this same Keystore and supports the enrolled
-///      authenticator. The current EIP-8141 key-slot design does not meet that assumption.
+/// @notice Experimental cross-chain pair: ERC-4337 proxy or EIP-8573 Default Account.
+/// @dev The protocol precompile must read the same Keystore as the implementation.
 contract UniversalAccountFactory {
     LeanAccount4337 public immutable implementation;
     address private immutable SENDER_CREATOR;
-    address private constant FRAME_ENTRY_POINT = address(0xaa);
     uint256 private constant MAX_INITCODE_SIZE = 49_152; // EIP-3860
-    address public constant DEFAULT_ACCOUNT = address(0x8141);
+    address public constant DEFAULT_ACCOUNT = DefaultAccount.DELEGATE;
     address public immutable frameHelper;
 
     /// @dev The constructor reads this only during CREATE2. The route stays out of the initcode.
@@ -49,7 +48,7 @@ contract UniversalAccountFactory {
     /// @dev The caller selects the route. Both use the same calldata, salt and CREATE2 initcode.
     function createAccount(IPortableAccountCore.Signer calldata initial, uint256 index) external returns (address) {
         bool proxy = msg.sender == SENDER_CREATOR;
-        require(proxy || msg.sender == FRAME_ENTRY_POINT, UnauthorizedCaller());
+        require(proxy || msg.sender == DefaultAccount.FRAME_ENTRY_POINT, UnauthorizedCaller());
 
         bytes memory code = _initCode(initial);
         address predicted = Create2.computeAddress(bytes32(index), keccak256(code));
@@ -70,6 +69,7 @@ contract UniversalAccountFactory {
         (bool ok, bytes memory result) = frameHelper.staticcall(abi.encodePacked(uint8(1), uint256(2)));
         require(ok && result.length == 32 && abi.decode(result, (address)) == predicted, WrongFrameSender());
         require(predicted.code.length == 0, AlreadyDeployed());
+        DefaultAccount.requireAvailable();
 
         creationHelper = frameHelper;
         account = _deploy(index, code);
@@ -114,9 +114,7 @@ contract UniversalAccountDeployment is Proxy {
 
             // Operation 5 executes SETSELFDELEGATE in the new account's context. EIP-7851
             // deposits the pending indicator only if initcode returns no runtime bytes.
-            Address.functionDelegateCall(
-                helper, abi.encodePacked(uint8(5), uint256(uint160(factory.DEFAULT_ACCOUNT())))
-            );
+            Address.functionDelegateCall(helper, abi.encodePacked(uint8(5), uint256(uint160(DefaultAccount.DELEGATE))));
             assembly ("memory-safe") {
                 return(0, 0)
             }

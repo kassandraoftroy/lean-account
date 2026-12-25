@@ -3,7 +3,9 @@ pragma solidity ^0.8.28;
 
 import {PackedUserOperation} from "account-abstraction/interfaces/PackedUserOperation.sol";
 import {Create2} from "@openzeppelin/contracts/utils/Create2.sol";
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 import {LeanAccount4337} from "../../src/LeanAccount4337.sol";
+import {DefaultAccount} from "../../src/libraries/DefaultAccount.sol";
 import {UniversalAccountFactory, UniversalAccountDeployment} from "../../src/UniversalAccountFactory.sol";
 import {IPortableAccountCore} from "../../src/interfaces/IPortableAccountCore.sol";
 import {LeanSphincsSigner} from "../utils/LeanSphincsSigner.sol";
@@ -29,6 +31,31 @@ contract DepositModelFactory is UniversalAccountFactory {
 contract FrameFactoryTest is FrameSetup {
     using LeanSphincsSigner for LeanSphincsSigner.Key;
 
+    function setUp() public override {
+        super.setUp();
+        vm.mockCall(
+            DefaultAccount.DELEGATE,
+            abi.encodeCall(IERC165.supportsInterface, (type(IERC165).interfaceId)),
+            abi.encode(true)
+        );
+    }
+
+    function test_defaultDeploymentRequiresThePrecompileButProxyDoesNot() public {
+        vm.clearMockedCalls();
+        IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
+        address sender = factory.getAddress(initial, 0);
+        _proveEcdsa(aliceKey, 0, _begin(sender));
+        vm.prank(FRAME_ENTRY_POINT);
+        vm.expectRevert(DefaultAccount.DefaultAccountUnavailable.selector);
+        factory.createAccount(initial, 0);
+        _assertNoSigner(sender);
+        assertEq(model.pendingDelegate(sender), address(0));
+
+        vm.prank(address(entryPoint.senderCreator()));
+        assertEq(factory.createAccount(initial, 0), sender);
+        _assertSigner(LeanAccount4337(payable(sender)), initial);
+    }
+
     function test_factoryRequiresThePinnedFrameHelper() public {
         vm.expectRevert(UniversalAccountFactory.InvalidFrameHelper.selector);
         new UniversalAccountFactory(implementation, recipient);
@@ -50,7 +77,8 @@ contract FrameFactoryTest is FrameSetup {
         vm.expectCall(address(universal), factoryData);
         vm.prank(FRAME_ENTRY_POINT);
         assertEq(universal.createAccount(initial, 42), sender);
-        assertEq(model.pendingDelegate(sender), address(0x8141));
+        assertEq(model.pendingDelegate(sender), DefaultAccount.DELEGATE);
+        assertNotEq(model.pendingDelegate(sender), address(0x8141));
         assertEq(universal.creationHelper(), address(0));
         bytes32 slot = bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1);
         assertEq(vm.load(sender, slot), bytes32(0));
@@ -96,7 +124,7 @@ contract FrameFactoryTest is FrameSetup {
     function test_defaultDeploymentRequiresMatchingClaimBeforeDelegation() public {
         IPortableAccountCore.Signer memory initial = _signer(frameEcdsa, aliceBytes);
         address sender = factory.getAddress(initial, 0);
-        vm.expectCall(address(model), abi.encodeCall(model.setSelfDelegate, (address(0x8141))), 0);
+        vm.expectCall(address(model), abi.encodeCall(model.setSelfDelegate, (DefaultAccount.DELEGATE)), 0);
         _begin(sender);
         _expectInvalidTransactionProof(initial, sender);
 
