@@ -188,32 +188,34 @@ Only after that check does the constructor execute
 [SETSELFDELEGATE](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate) to the EIP-8573
 precompile. The factory checks that the protocol deposited the expected indicator.
 The universal factory uses its own CREATE2 initcode, so its predictions differ from the
-[canonical EIP-7997 deployment in the draft](https://github.com/forshtat/EIPs/blob/a6e0ffa624690e81fac4a6e7790d6acc3f94739d/EIPS/eip-8573.md#L265-L282).
+[canonical EIP-7997 deployment in the draft](https://github.com/forshtat/EIPs/blob/c7d7552334d8a2ed688a7180d4d3f160309bdff6/EIPS/eip-8573.md#L267-L284).
 
-The modeled Default Account calls `keystore.authenticateTransaction(account, auth)` again during
-VERIFY. Both checks use the same transaction claims, so each key signs only once.
+The [EIP-8573 VERIFY frame](https://github.com/forshtat/EIPs/blob/c7d7552334d8a2ed688a7180d4d3f160309bdff6/EIPS/eip-8573.md#L146-L152)
+carries `0xfc735e99 ‖ auth`, the selector of `verify()` followed by the raw authorization bytes.
+The Default Account strips the selector and calls `keystore.authenticateTransaction(account, auth)`
+again. Both checks use the same transaction claims, so each key signs only once.
 
 ### Optional persistent extensions
 
 The factory always starts the Frames account on the protocol precompile. To extend it later,
 the owner calls `setDelegate(wallet)` in a SENDER frame targeting the account itself. The wallet
 inherits [LeanAccountBase](src/LeanAccountBase.sol). The address and Keystore rows stay in place.
-The base forwards calls from `0xaa` directly to the precompile, including raw VERIFY data.
-It also forwards ETH receipts and unhandled calls, preserving the caller, value and account context.
 
-Write ordinary external functions on a separate extension contract. In the wallet, override
-`_extensionFor(bytes4 selector)` to return the extension's fixed address for each added selector
-and `address(0)` for everything else. Use private constants or immutables. Public functions,
-generated getters and `receive()` on the wallet bypass the fallback. Leave protocol selectors
-such as `setDelegate` unregistered so the owner can return to the Default Account.
+Add ordinary Solidity methods and getters directly to the wallet. Solidity dispatches them
+locally. The base reserves `verify()` and forwards its complete calldata, ETH receipts and
+unhandled calls to the Default Account by `DELEGATECALL`. The caller, value and account
+context are preserved. Even if `auth` starts with a wallet selector, the first four bytes of
+a correctly encoded VERIFY frame always select `verify()`.
 
-Call the account address using the extension's ABI. The base forwards the full calldata by
-`DELEGATECALL` and returns the extension's result. An extension revert ends the call.
-The extension runs with full account authority and must authorize its callers. Its storage
-writes affect the account. Use distinct storage namespaces for stateful extensions.
+Wallet methods run with full account authority. Check callers explicitly and never treat
+the Frames entry point as proof of owner authorization. Leave the other Default Account
+selectors free, especially `setDelegate(address)`, so the owner can switch back.
 
 The [Frames public mempool rules](https://eips.ethereum.org/EIPS/eip-8141#mempool) exclude
-this custom deployment and the extension's DELEGATECALL during VERIFY. Assume private or local inclusion.
+this custom deployment and the base's `DELEGATECALL` during VERIFY. The proposed
+[Keystore exception](https://github.com/lightclient/EIPs/blob/89f14eca4c447eb0f92c9913dc6a94059a993b04/EIPS/eip-8141.md#L1075-L1082)
+covers a direct lookup from the wallet. Here the Default Account makes the lookup inside
+the delegated call. Assume private or local inclusion.
 
 A deployed proxy cannot become a native delegation at that address. Do not delegate a native
 account to LeanAccount4337. It has no `setDelegate` exit.
