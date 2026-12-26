@@ -11,9 +11,9 @@ signer list, key ID or public key cache.
 ## One factory, two deployment routes
 
 [UniversalAccountFactory](src/UniversalAccountFactory.sol) predicts **the same address** for
-an ERC-4337 proxy on one chain and a native Default Account on another.
+an ERC-4337 proxy on one chain and an EIP-8573 Default Account on another.
 `createAccount(initial, index)` returns that address on either route. The authorized caller
-selects the route without a flag or a probe for Frames support.
+selects the route. Only the Frames route checks for the Default Account precompile.
 
 ```text
           SenderCreator        Frames entry point (0xaa)
@@ -29,11 +29,10 @@ selects the route without a flag or a probe for Frames support.
 ```
 
 > [!WARNING]
-> **The native route is experimental.** It assumes a Default Account that reads the same
-> Keystore instance as LeanAccount4337, as proposed in [EIP PR #13025](https://github.com/ethereum/EIPs/pull/13025).
-> The [EIP-8141 draft](https://eips.ethereum.org/EIPS/eip-8141#account-key) reads
-> local key slots that this factory never writes. Using the native route under those rules
-> could leave funds inaccessible. The ERC-4337 route works without Frames.
+> **The Frames route assumes [Alex's EIP-8573 proposal](https://github.com/ethereum/EIPs/pull/12993).**
+> Its Default Account precompile must use the same Keystore as LeanAccount4337.
+> The address is unassigned. [`0x8573`](src/libraries/DefaultAccount.sol) is a test placeholder.
+> Do not fund these predictions. The ERC-4337 route works without Frames or the precompile.
 
 ## Portability
 
@@ -45,8 +44,8 @@ selects the route without a flag or a probe for Frames support.
 
 LeanAccount4337 implements the classic interface. Its proxy can migrate to another compatible
 implementation at the same address. It has no Frames validation or delegation entry points.
-The Frames interface describes the proposed wallet API. The protocol's current default code
-does not expose this Solidity ABI.
+The Frames interface describes a proposed wallet API. EIP-8573 provides `setDelegate`
+but does not specify a `keystore()` getter.
 
 ## Keystore and authenticators
 
@@ -133,8 +132,8 @@ calculation. Match the factory, implementation and authenticator addresses, crea
 encoded initial key and index across chains. Pin the build, deployer, salts and dependencies,
 including the Keystore and Frames helper. See the [prediction tests](test/UniversalAccountFactory.t.sol).
 
-**Breaking change.** The constructor now takes the initial signer directly in place of encoded
-initializer calldata. Recompute predictions and signatures for this build. Existing local-signer wallets
+**Breaking change.** The EIP-8573 target changes the factory and account creation code.
+Recompute predictions and signatures for this build. Existing local-signer wallets
 require explicit enrollment before a switch to Keystore-based authentication. Keep the original deployment
 inputs and keys for previously funded addresses. Each chain keeps its own Keystore rows and nonces.
 Rotation on one chain does not secure an unused address elsewhere.
@@ -177,22 +176,46 @@ Allow gas for a cold signer row even if an invalid estimation signature skips th
 > during validation and requests 900,000 verification gas, above the current 500,000 cap. Until these
 > limits change, use a compatible private bundler or submit the operation directly to `EntryPoint.handleOps`.
 
-### Native Default Account (experimental)
+### Frames Default Account (experimental)
 
 In the [Frames model](test/frame/Factory.t.sol), proof frames for each required key precede
 deployment. A DEFAULT frame calls `createAccount(initial, index)` through the Frames entry
-point (`0xaa`). The factory requires `TXPARAM_SENDER` to match the predicted address and sets
-a transient helper address. The constructor enrolls the key, then calls
+point (`0xaa`). The factory checks `TXPARAM_SENDER` against the predicted address, checks that
+the precompile answers ERC-165 and sets a transient helper address. The constructor enrolls the key, then calls
 `keystore.authenticateTransaction(address(this), auth)` with `auth = authenticator ‖ key`.
 The result must match the enrolled ID with `config == 0`. Failure rolls back enrollment.
 Only after that check does the constructor execute
-[SETSELFDELEGATE](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate) with the provisional
-default marker `0x8141`. The factory checks that the protocol deposited the expected indicator.
+[SETSELFDELEGATE](https://eips.ethereum.org/EIPS/eip-7851#setselfdelegate) to the EIP-8573
+precompile. The factory checks that the protocol deposited the expected indicator.
+The universal factory uses its own CREATE2 initcode, so its predictions differ from the
+[canonical EIP-7997 deployment in the draft](https://github.com/forshtat/EIPs/blob/c7d7552334d8a2ed688a7180d4d3f160309bdff6/EIPS/eip-8573.md#L267-L284).
 
-The modeled Default Account calls `keystore.authenticateTransaction(account, auth)` again during
-VERIFY. Both checks use the same transaction claims, so each key signs only once. The current
-[Frames mempool rules](https://eips.ethereum.org/EIPS/eip-8141#mempool) restrict deployment
-during validation. Assume private or local inclusion.
+The [EIP-8573 VERIFY frame](https://github.com/forshtat/EIPs/blob/c7d7552334d8a2ed688a7180d4d3f160309bdff6/EIPS/eip-8573.md#L146-L152)
+carries `0xfc735e99 ‖ auth`, the selector of `verify()` followed by the raw authorization bytes.
+The Default Account strips the selector and calls `keystore.authenticateTransaction(account, auth)`
+again. Both checks use the same transaction claims, so each key signs only once.
+
+### Optional persistent extensions
+
+The factory always starts the Frames account on the protocol precompile. To extend it later,
+the owner calls `setDelegate(wallet)` in a SENDER frame targeting the account itself. The wallet
+inherits [LeanAccountBase](src/LeanAccountBase.sol). The address and Keystore rows stay in place.
+
+Add ordinary Solidity methods and getters directly to the wallet. Solidity dispatches them
+locally. The base reserves `verify()` and forwards its complete calldata, ETH receipts and
+unhandled calls to the Default Account by `DELEGATECALL`. The caller, value and account
+context are preserved. Even if `auth` starts with a wallet selector, the first four bytes of
+a correctly encoded VERIFY frame always select `verify()`.
+
+Wallet methods run with full account authority. Check callers explicitly and never treat
+the Frames entry point as proof of owner authorization. Leave the other Default Account
+selectors free, especially `setDelegate(address)`, so the owner can switch back.
+
+The [Frames public mempool rules](https://eips.ethereum.org/EIPS/eip-8141#mempool) exclude
+this custom deployment and the base's `DELEGATECALL` during VERIFY. The proposed
+[Keystore exception](https://github.com/lightclient/EIPs/blob/89f14eca4c447eb0f92c9913dc6a94059a993b04/EIPS/eip-8141.md#L1075-L1082)
+covers a direct lookup from the wallet. Here the Default Account makes the lookup inside
+the delegated call. Assume private or local inclusion.
 
 A deployed proxy cannot become a native delegation at that address. Do not delegate a native
 account to LeanAccount4337. It has no `setDelegate` exit.
@@ -209,9 +232,8 @@ route before the wallet chooses how to deploy.
 
 The [test-only experiment](test/ERC6492.t.sol) uses EntryPoint v0.9's `delegateAndRevert` to
 simulate deployment and ERC-1271 verification, then rolls back the proxy and its Keystore row.
-It shows what LeanAccount4337 would accept. The native Default Account may use different
-message signing rules even with the same Keystore. A shared predeployment check is deferred
-until those rules are defined.
+It shows what LeanAccount4337 would accept. EIP-8573 specifies the same EIP-712 message
+format. This preview does not exercise the protocol precompile.
 
 **Rotation** adds the replacement row, verifies possession through the Keystore and removes the old row
 atomically. The two IDs must differ. A failed check rolls back both writes.
